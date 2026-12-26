@@ -106,12 +106,166 @@ neutralino-vk \
   --draft-max 3 --draft-p-min 0.85
 ```
 
-### Single-shot CLI
+### Zero-extra-weights n-gram self-speculation
 ```bash
-neutralino-vk -m /path/to/model-fv51.weights -p "Write a binary search in C++20."
+neutralino-vk \
+  -m /path/to/model-fv51.weights \
+  --serve --spec-type ngram-simple --draft-max 3
 ```
 
-Run `neutralino-vk --help` for all flags (`llama.cpp`-style conventions).
+### Single-shot CLI & Diagnostics
+```bash
+# Direct prompt
+neutralino-vk -m /path/to/model-fv51.weights -p "Write a binary search in C++20." -n 256 --temp 0
+
+# Read prompt from a file
+neutralino-vk -m /path/to/model-fv51.weights -f prompt.txt -n 512
+
+# Verify reference shaders, benchmark kernels, or dump GPU stage timestamps
+neutralino-vk -m /path/to/model-fv51.weights --verify
+neutralino-vk --bench
+neutralino-vk -m /path/to/model-fv51.weights -p "Hello" --profile
+
+# Select a specific GPU or force the portable dp4a non-WMMA fallback
+NEUTRALINO_DEVICE=Arc neutralino-vk -m /path/to/model-fv51.weights --serve
+NEUTRALINO_NO_WMMA=1 neutralino-vk -m /path/to/model-fv51.weights --serve
+```
+
+### Calling the HTTP Server
+```bash
+# Chat completion
+curl http://127.0.0.1:47995/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "model-fv51",
+    "messages": [{"role": "user", "content": "Explain Vulkan cooperative matrices in 3 lines."}],
+    "temperature": 0.0,
+    "max_tokens": 128
+  }'
+
+# Raw text completion
+curl http://127.0.0.1:47995/v1/completions \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "int main() {", "max_tokens": 64, "temperature": 0.0}'
+
+# Health, props, slots, tokenize, detokenize, and Prometheus metrics (with --metrics)
+curl http://127.0.0.1:47995/health
+curl http://127.0.0.1:47995/props
+curl http://127.0.0.1:47995/slots
+curl http://127.0.0.1:47995/v1/models
+curl http://127.0.0.1:47995/tokenize -H "Content-Type: application/json" -d '{"content": "hello world"}'
+curl http://127.0.0.1:47995/detokenize -H "Content-Type: application/json" -d '{"tokens": [15339, 1917]}'
+curl http://127.0.0.1:47995/metrics
+```
+
+---
+
+## CLI Flags Reference
+
+`neutralino-vk` follows `llama.cpp`-style conventions (`--flag value` or `--flag=value`).
+
+### Model & Paths
+| Flag | Description |
+|---|---|
+| `-m, --model PATH` | Path to FV51 `.weights` file (also accepted positionally). |
+| `--model-dir DIR` | Directory containing `tokenizer.json` / `config.json` (auto-detected if omitted). |
+| `--spv-dir DIR` | SPIR-V shader directory (`NEUTRALINO_SPV_DIR`, `<exe_dir>/spv`, or build dir). |
+| `-a, --alias NAME` | Model ID exposed by `/v1/models` (default: file stem). |
+| `--chat-template PATH` | Optional chat template file path. |
+| `-sys, --system-prompt TEXT` | Default system prompt prepended when absent. |
+
+### Context, Batching & KV Cache
+| Flag | Description |
+|---|---|
+| `-c, --ctx-size N` | Context window (`0` = native `131072`; rounded up to power of 2 `>= 1024`). |
+| `-b, --batch-size N` | Logical prompt batch size (default: `1024`). |
+| `-ub, --ubatch-size N` | GPU microbatch size `16..1024` (default: `1024`). |
+| `-ctk, --cache-type-k TYPE` | K cache quantization type: `q8_0` (default). |
+| `-ctv, --cache-type-v TYPE` | V cache quantization type: `q8_0` (default). |
+| `-fa, --flash-attn [on\|off\|auto]` | Flash-Attention toggle (default: `on`; Q8 ring KV always uses FA kernels). |
+| `-np, --parallel N` | Parallel slots (currently single-slot: `1`). |
+| `-ngl, --gpu-layers N` | Accepted for `llama.cpp` parity (always full GPU offload). |
+| `-t, --threads N` | Accepted for `llama.cpp` parity. |
+| `--prefix-cache` / `--no-prefix-cache` | Enable/disable lossless SWA + `sconv` prefix caching (default: on). |
+| `--keep N` | Preserve `N` leading tokens on context shift (default: `2048`). |
+| `--context-shift` / `--no-context-shift` | Truncate middle when prompt exceeds `ctx-size` (default: on; off returns HTTP 400). |
+
+### Speculative Drafting
+| Flag | Description |
+|---|---|
+| `--spec-type TYPE` | `none` (default) \| `ngram-simple` \| `draft`. |
+| `-md, --model-draft PATH` | Path to `FEAG3M01` draft weights file. |
+| `--draft-max N` | Max draft tokens per verify step (default: `3`). |
+| `--draft-min N` | Min draft tokens (default: `0`). |
+| `--draft-p-min F` | Adaptive stop min top-1 softmax probability (`0` = fixed `draft-max`; default: `0.85`). |
+| `--draft-mode N` | Draft input mode: `0`=gate, `1`=emb+step_bias (default), `2`=emb+gt*h. |
+
+### Sampling Defaults (overridable per HTTP request)
+| Flag | Description |
+|---|---|
+| `-n, --predict, --max-tokens N` | Max generated tokens (default: `1024` server, `128` CLI). |
+| `--temp, --temperature F` | Sampling temperature (default: `0.7`; `0.0` enables greedy speculative decoding). |
+| `--top-p F` | Nucleus sampling threshold (default: `0.95`). |
+| `--top-k N` | Top-k sampling (default: `40`, max `64` on GPU topk). |
+| `--min-p F` | Min-p relative probability filter (default: `0.0`). |
+| `--typ-p, --typical-p F` | Locally-typical sampling threshold (default: `1.0`). |
+| `--dynatemp-range F` | Dynamic temperature range (default: `0.0`). |
+| `--repeat-penalty F` | Repetition penalty (default: `1.0`). |
+| `--presence-penalty F` | OpenAI presence penalty (default: `0.0`). |
+| `--frequency-penalty F` | OpenAI frequency penalty (default: `0.0`). |
+| `--repeat-last-n N` | Tokens considered for penalties (`-1` = all; default: `64`). |
+| `-s, --seed N` | RNG seed (`-1` = random). |
+
+### Reasoning & Tools
+| Flag | Description |
+|---|---|
+| `--reasoning-effort, --effort LEVEL` | `none` \| `minimal` \| `low` \| `medium` (default) \| `high` \| `xhigh` \| `max`. |
+| `--reasoning-format FMT` | `auto` (default) \| `deepseek` \| `none` (strips `<think>`). |
+| `--reasoning-budget N` | Max thinking tokens (`-1` = unlimited). |
+| `--thinking` / `--no-thinking` | Enable or disable thinking by default. |
+| `--parse-tool-calls` / `--no-parse-tool-calls` | Enable/disable structured `tool_calls` parsing (default: on). |
+
+### OpenAI-Compatible Server
+| Flag | Description |
+|---|---|
+| `--serve` | Start HTTP server. |
+| `--host ADDR` | Bind address (default: `127.0.0.1`). |
+| `--port PORT` | Listen port (default: `47995`). |
+| `--api-key KEY` | Require `Authorization: Bearer KEY` on non-health routes. |
+| `--api-key-file PATH` | Read Bearer API key from file. |
+| `--cors-origin ORIGIN` | `Access-Control-Allow-Origin` header (default: `*`). |
+| `--timeout SEC` | Socket read/write timeout in seconds (`0` = none). |
+| `--log-file PATH` | Append server logs to `PATH`. |
+| `--metrics` | Enable Prometheus `GET /metrics` endpoint. |
+| `--slots` / `--no-slots` | Enable/disable `GET /slots` endpoint (default: on). |
+
+### Modes & Diagnostics
+| Flag | Description |
+|---|---|
+| `-p, --prompt TEXT` | Run single-shot CLI inference. |
+| `-f, --file PATH` | Read single-shot prompt from file. |
+| `--verify` | Run reference shader verification suite. |
+| `--bench` | Run isolated kernel benchmark. |
+| `--profile` | Dump per-stage GPU timestamp breakdown. |
+| `-v, --verbose` | Verbose logging. |
+| `--version` | Print version and exit. |
+| `-h, --help` | Show help and exit. |
+
+---
+
+## HTTP Endpoints
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/health`, `/v1/health` | Status, model alias, `ctx_size` (never requires API key). |
+| `GET` | `/v1/models` | OpenAI-compatible model list & context metadata. |
+| `POST` | `/v1/chat/completions`, `/chat/completions` | Streaming (SSE) & non-streaming chat, tools, reasoning, timings. |
+| `POST` | `/v1/completions`, `/completions` | Raw text completion (streaming & non-streaming). |
+| `POST` | `/tokenize`, `/v1/tokenize` | Tokenize text to token IDs. |
+| `POST` | `/detokenize`, `/v1/detokenize` | Detokenize token IDs to text. |
+| `GET` | `/props` | Active context size, sampling defaults, KV cache type, reasoning mode. |
+| `GET` | `/slots` | Single-slot processing state (toggle with `--no-slots`). |
+| `GET` | `/metrics` | Prometheus counters (requires `--metrics`). |
 
 ---
 
