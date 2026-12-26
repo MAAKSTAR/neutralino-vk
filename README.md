@@ -65,7 +65,7 @@ Runs quantized weights directly on the GPU without dequantizing to FP16 in memor
 - Linux x86_64 (or compatible POSIX host)
 - CMake `>= 3.16` and a C++20 compiler (`g++` or `clang++`)
 - Vulkan 1.3 headers & loader (`libvulkan-dev` / `vulkan-icd-loader`)
-- `glslc` (from `shaderc` / Vulkan SDK)
+- `glslc` (from `shaderc >= 2024` / LunarG Vulkan SDK — Ubuntu 24.04 distro `glslc` is too old for `coopmat` optimization)
 - Vulkan 1.3 driver with `shaderFloat16`, `shaderInt8`, `storageBuffer8BitAccess`, `storageBuffer16BitAccess`, and `shaderIntegerDotProduct`
 
 ---
