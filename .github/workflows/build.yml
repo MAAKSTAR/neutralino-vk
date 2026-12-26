@@ -17,7 +17,7 @@ jobs:
           sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-noble.list https://packages.lunarg.com/vulkan/lunarg-vulkan-noble.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ libvulkan-dev shaderc
+            cmake ninja-build g++ libvulkan-dev vulkan-headers shaderc
           glslc --version
 
       - name: Configure
