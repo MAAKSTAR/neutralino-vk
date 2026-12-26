@@ -224,7 +224,8 @@ void main() {
         barrier();
 
         // Load V0, V1 ONCE and reuse across all 3 Q heads!
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> V0, V1;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> V0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> V1;
         coopMatLoad(V0, s_V, (wave * 32u +  0u), KS, gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(V1, s_V, (wave * 32u + 16u), KS, gl_CooperativeMatrixLayoutRowMajor);
 

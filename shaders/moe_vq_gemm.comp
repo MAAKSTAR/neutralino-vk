@@ -100,7 +100,10 @@ void main() {
 
     for (uint p0 = 0u; p0 < cnt; p0 += BN) {
         uint tm = min(BN, cnt - p0);
-        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C00, C01, C10, C11;
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C00;
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C01;
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C10;
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C11;
         C00 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
         C01 = C00; C10 = C00; C11 = C00;
 
@@ -176,8 +179,10 @@ void main() {
             barrier();
 
             for (uint kk4 = 0u; kk4 < 16u; kk4 += 4u) {
-                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A0, A1;
-                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B0, B1;
+                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A0;
+                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A1;
+                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B0;
+                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B1;
                 coopMatLoad(A0, s_W, (wr0 +  0u) * WS4 + kk4, WS4, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(A1, s_W, (wr0 + 16u) * WS4 + kk4, WS4, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(B0, s_X,  0u * WS4 + kk4,         WS4, gl_CooperativeMatrixLayoutColumnMajor);

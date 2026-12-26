@@ -109,7 +109,8 @@ void main() {
 
         for (uint kk = 0u; kk < 64u; kk += 16u) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B0, B1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B1;
             coopMatLoad(A,  s_W, wr * WS + kk, WS, gl_CooperativeMatrixLayoutRowMajor);
             coopMatLoad(B0, s_X, wn * WS + kk, WS, gl_CooperativeMatrixLayoutColumnMajor);
             coopMatLoad(B1, s_X, (wn + 16u) * WS + kk, WS, gl_CooperativeMatrixLayoutColumnMajor);
