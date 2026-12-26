@@ -1,5 +1,10 @@
 # neutralino-vk
 
+[![Build](https://github.com/MAAKSTAR/neutralino-vk/actions/workflows/build.yml/badge.svg)](https://github.com/MAAKSTAR/neutralino-vk/actions/workflows/build.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Vulkan 1.3](https://img.shields.io/badge/Vulkan-1.3-red.svg)](https://www.vulkan.org/)
+[![Platform: Linux](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)](#requirements)
+
 Clean-room Vulkan 1.3 compute runtime for **FV51 (`Inkling2Loop`)** and its **EAGLE-3 v2 / DFlare (`FEAG3M01`)** speculative draft head.
 
 Runs quantized weights directly on the GPU without dequantizing to FP16 in memory, with hardware WMMA (`16×16×16`) on RDNA 3/3.5/4 and NVIDIA, plus automatic portable `dp4a` / non-WMMA fallbacks for Intel Arc, Intel iGPUs, and AMD RDNA 2.
