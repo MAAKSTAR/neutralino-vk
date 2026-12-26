@@ -1,0 +1,88 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Ultra-fast coalesced RDNA3 wave32 5-bit g64 GEMV (split-K=4, 32 rows/WG, 128 threads/WG).
+// Dispatch: (div_ceil(rows, 32), 1, 1).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PayBuf { uvec2 pay2[]; };
+layout(std430, binding = 1) readonly buffer ScaleBuf { float16_t scales[]; };
+layout(std430, binding = 2) readonly buffer InBuf { vec4 x4[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float y[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint rows;
+    uint cols;
+    uint group_size; // 64
+} pc;
+
+const float LLOYD5[32] = float[32](
+    -3.276715, -2.709236, -2.337161, -2.048913, -1.807721, -1.596595, -1.406185, -1.230744,
+    -1.066455, -0.910632, -0.761291, -0.616906, -0.476260, -0.338342, -0.202285, -0.067310,
+     0.067310,  0.202285,  0.338342,  0.476260,  0.616906,  0.761291,  0.910632,  1.066455,
+     1.230744,  1.406185,  1.596595,  1.807721,  2.048913,  2.337161,  2.709236,  3.276715
+);
+
+shared uint s_pair5[1024];
+shared float s_red[4][32];
+
+float dot8_q5p(uint lo_w, uint hi_b, uint cb) {
+    vec2 v0 = unpackHalf2x16(s_pair5[( lo_w         & 0xFFu) | ((hi_b & 0x03u) << 8u)]);
+    vec2 v1 = unpackHalf2x16(s_pair5[((lo_w >>  8u) & 0xFFu) | ((hi_b & 0x0Cu) << 6u)]);
+    vec2 v2 = unpackHalf2x16(s_pair5[((lo_w >> 16u) & 0xFFu) | ((hi_b & 0x30u) << 4u)]);
+    vec2 v3 = unpackHalf2x16(s_pair5[((lo_w >> 24u) & 0xFFu) | ((hi_b & 0xC0u) << 2u)]);
+    uint xbi = cb >> 2;
+    return dot(vec4(v0, v1), x4[xbi]) + dot(vec4(v2, v3), x4[xbi + 1u]);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint rl = tid & 31u;
+    uint k = tid >> 5;
+    uint rt = gl_WorkGroupID.x;
+    uint row = (rt << 5) + rl;
+
+    for (uint i = tid; i < 1024u; i += 128u) {
+        uint lo0 = i & 15u;
+        uint lo1 = (i >> 4u) & 15u;
+        uint hi0 = (i >> 8u) & 1u;
+        uint hi1 = (i >> 9u) & 1u;
+        s_pair5[i] = packHalf2x16(vec2(LLOYD5[lo0 | (hi0 << 4u)], LLOYD5[lo1 | (hi1 << 4u)]));
+    }
+    barrier();
+
+    uint n_ct = pc.cols >> 6;
+    uint sb_base = rt * n_ct * 160u;
+    uint sc_base = rt * n_ct * 32u + rl;
+    float acc = 0.0;
+
+    if (row < pc.rows) {
+        for (uint ct = k; ct < n_ct; ct += 4u) {
+            uint sb = sb_base + ct * 160u;
+            uint cb = ct << 6;
+            uvec2 hi   = pay2[sb + 128u + rl];
+            uvec2 lo0a = pay2[sb + rl * 2u + 0u];
+            uvec2 lo0b = pay2[sb + rl * 2u + 1u];
+            uvec2 lo1a = pay2[sb + 64u + rl * 2u + 0u];
+            uvec2 lo1b = pay2[sb + 64u + rl * 2u + 1u];
+            float sc = float(scales[sc_base + ct * 32u]);
+            float ls = dot8_q5p(lo0a.x,  hi.x        & 0xFFu, cb +  0u)
+                     + dot8_q5p(lo0a.y, (hi.x >>  8u) & 0xFFu, cb +  8u)
+                     + dot8_q5p(lo0b.x, (hi.x >> 16u) & 0xFFu, cb + 16u)
+                     + dot8_q5p(lo0b.y, (hi.x >> 24u) & 0xFFu, cb + 24u)
+                     + dot8_q5p(lo1a.x,  hi.y        & 0xFFu, cb + 32u)
+                     + dot8_q5p(lo1a.y, (hi.y >>  8u) & 0xFFu, cb + 40u)
+                     + dot8_q5p(lo1b.x, (hi.y >> 16u) & 0xFFu, cb + 48u)
+                     + dot8_q5p(lo1b.y, (hi.y >> 24u) & 0xFFu, cb + 56u);
+            acc = fma(ls, sc, acc);
+        }
+    }
+
+    s_red[k][rl] = acc;
+    barrier();
+    if (k == 0u && row < pc.rows) {
+        y[row] = (s_red[0][rl] + s_red[1][rl]) + (s_red[2][rl] + s_red[3][rl]);
+    }
+}

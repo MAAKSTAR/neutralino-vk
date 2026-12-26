@@ -1,0 +1,20 @@
+#version 460
+
+// Pure-compute vec4 copy to eliminate COMPUTE -> TRANSFER -> COMPUTE domain-switch stalls.
+// Dispatch: (div_ceil(count4, 256), 1, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcBuf { vec4 src[]; };
+layout(std430, binding = 1) writeonly buffer DstBuf { vec4 dst[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint src_off4;
+    uint dst_off4;
+    uint count4;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.count4) dst[pc.dst_off4 + i] = src[pc.src_off4 + i];
+}

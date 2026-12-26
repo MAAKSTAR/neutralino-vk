@@ -1,0 +1,17 @@
+#version 460
+// Standard SwiGLU for dense draft MLP: dst[i] = silu(gate[i]) * up[i]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer GateBuf { float g[]; };
+layout(std430, binding = 1) readonly buffer UpBuf { float u[]; };
+layout(std430, binding = 2) writeonly buffer OutBuf { float dst[]; };
+
+layout(push_constant) uniform PC { uint n; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    float gv = g[i];
+    float sg = gv / (1.0 + exp(-clamp(gv, -60.0, 60.0)));
+    dst[i] = sg * u[i];
+}

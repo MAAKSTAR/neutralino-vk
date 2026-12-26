@@ -1,0 +1,70 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Batched MoE Router stage 1: sigmoid + bias + parallel Top-8 per token (gy = tok).
+// Dispatch: (1, T, 1).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BiasBuf { float bias[]; };
+layout(std430, binding = 1) readonly buffer LogitBuf { float logits[]; }; // [T, n_experts]
+layout(std430, binding = 2) writeonly buffer TopIdxBuf { uint top_idx[]; }; // [T, top_k]
+layout(std430, binding = 3) writeonly buffer TopWtBuf { float top_wt[]; };  // [T, top_k]
+
+layout(push_constant) uniform PushConsts {
+    uint num_experts; // 128
+    uint top_k;       // 8
+    float route_scale;
+} pc;
+
+shared float s_scores[128];
+shared float s_wmax[4];
+shared uint s_widx[4];
+shared uint s_pi[8];
+shared float s_pw[8];
+shared uint s_best;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+    uint tok = gl_WorkGroupID.y;
+    uint lbase = tok * pc.num_experts;
+
+    float my_score = 0.0;
+    float my_sel = -1e30;
+    if (tid < pc.num_experts) {
+        my_score = 1.0 / (1.0 + exp(-logits[lbase + tid]));
+        s_scores[tid] = my_score;
+        my_sel = my_score + bias[tid];
+    }
+    barrier();
+
+    float picked_sum = 0.0;
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        float wm = subgroupMax(my_sel);
+        uint wi = subgroupMin((my_sel == wm) ? tid : 0xFFFFu);
+        if (lane == 0u) { s_wmax[wave] = wm; s_widx[wave] = wi; }
+        barrier();
+        if (tid == 0u) {
+            float bv = s_wmax[0]; uint bi = s_widx[0];
+            for (uint w = 1u; w < 4u; ++w) {
+                if (s_wmax[w] > bv || (s_wmax[w] == bv && s_widx[w] < bi)) { bv = s_wmax[w]; bi = s_widx[w]; }
+            }
+            s_best = bi;
+            s_pi[k] = bi;
+            s_pw[k] = s_scores[bi];
+            picked_sum += s_scores[bi];
+        }
+        barrier();
+        if (tid == s_best) my_sel = -1e30;
+    }
+    if (tid == 0u) {
+        float inv_sum = pc.route_scale / (picked_sum + 1e-20);
+        uint ob = tok * pc.top_k;
+        for (uint k = 0u; k < pc.top_k; ++k) {
+            top_idx[ob + k] = s_pi[k];
+            top_wt[ob + k] = s_pw[k] * inv_sum;
+        }
+    }
+}

@@ -1,0 +1,81 @@
+#version 460
+// Clean-room EAGLE-3 v2 / DFlare 4-tap per-channel fusion shader.
+// Inputs: tap0 (eff17), tap1 (eff29), tap2 (eff41), tap3 (final_ar).
+// Outputs: 4 fused & RMSNormed streams:
+//   out_stream[0] = rmsnorm(sum_j fuse_w[0,j] * rmsnorm(tap_j, tap_norm_j), input_dflare_norm)
+//   out_stream[1..3] = rmsnorm(sum_j fuse_w[i,j] * rmsnorm(tap_j, tap_norm_j), E{i-1}.dflare_norm)
+// Dispatch: (4, 1, 1) — one workgroup per output stream.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Tap0 { float t0[]; };
+layout(std430, binding = 1) readonly buffer Tap1 { float t1[]; };
+layout(std430, binding = 2) readonly buffer Tap2 { float t2[]; };
+layout(std430, binding = 3) readonly buffer Tap3 { float t3[]; };
+layout(std430, binding = 4) readonly buffer TapNorm { float tn[]; };     // 4 * H
+layout(std430, binding = 5) readonly buffer FuseW { float fw[]; };       // 4 * 4 * H
+layout(std430, binding = 6) readonly buffer OutNorm { float on[]; };     // 4 * H (in_df, E0, E1, E2)
+layout(std430, binding = 7) buffer OutBuf { float dst[]; };    // 4 * H
+
+layout(push_constant) uniform PC {
+    uint hidden;
+    float eps;
+} pc;
+
+shared float s_red[256];
+shared float s_inv[4];
+shared float s_out_inv;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint out_i = gl_WorkGroupID.x;
+    uint H = pc.hidden;
+
+    // 1. Compute inverse RMS of each of the 4 input taps.
+    for (uint j = 0u; j < 4u; ++j) {
+        float ss = 0.0;
+        for (uint c = tid; c < H; c += 256u) {
+            float v = (j == 0u) ? t0[c] : ((j == 1u) ? t1[c] : ((j == 2u) ? t2[c] : t3[c]));
+            ss = fma(v, v, ss);
+        }
+        s_red[tid] = ss;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        if (tid == 0u) s_inv[j] = inversesqrt(s_red[0] / float(H) + pc.eps);
+        barrier();
+    }
+
+    // 2. Fuse channels linearly: fused[c] = sum_j fw[out_i, j, c] * (tap_j[c] * s_inv[j] * tn[j, c])
+    float out_ss = 0.0;
+    uint fbase = out_i * 4u * H;
+    uint obase = out_i * H;
+    for (uint c = tid; c < H; c += 256u) {
+        float v0 = t0[c] * s_inv[0] * tn[0u * H + c];
+        float v1 = t1[c] * s_inv[1] * tn[1u * H + c];
+        float v2 = t2[c] * s_inv[2] * tn[2u * H + c];
+        float v3 = t3[c] * s_inv[3] * tn[3u * H + c];
+        float sum = fw[fbase + 0u * H + c] * v0
+                  + fw[fbase + 1u * H + c] * v1
+                  + fw[fbase + 2u * H + c] * v2
+                  + fw[fbase + 3u * H + c] * v3;
+        dst[obase + c] = sum;
+        out_ss = fma(sum, sum, out_ss);
+    }
+
+    s_red[tid] = out_ss;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        barrier();
+    }
+    if (tid == 0u) s_out_inv = inversesqrt(s_red[0] / float(H) + pc.eps);
+    barrier();
+
+    float oinv = s_out_inv;
+    for (uint c = tid; c < H; c += 256u) {
+        dst[obase + c] = dst[obase + c] * oinv * on[obase + c];
+    }
+}

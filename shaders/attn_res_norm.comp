@@ -1,0 +1,128 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused vec4 AttnRes + optional RMSNorm (+ optional direct cur_h slot without copy_f32!).
+// Computes softmax(dot(query, rmsnorm(blk[k]))) weighted sum, then optionally applies
+// RMSNorm(mix, eps) * gamma directly to out[].
+// - use_cur_h != 0: treats cur_h[] as block index (num_blocks - 1) so no copy_f32 is needed!
+// - use_ln    != 0: fuses final RMSNorm * gamma into the same single-WG dispatch!
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BlocksBuf { vec4 blocks4[]; };
+layout(std430, binding = 1) readonly buffer QueryBuf { vec4 query4[]; };
+layout(std430, binding = 2) readonly buffer CurHBuf { vec4 cur_h4[]; };
+layout(std430, binding = 3) readonly buffer GammaBuf { vec4 gamma4[]; };
+layout(std430, binding = 4) writeonly buffer OutBuf { vec4 out4[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint num_blocks;
+    uint hidden;     // 2304 (multiple of 4)
+    float eps;       // 1e-6
+    uint norm_vals;  // 1
+    uint use_cur_h;  // 1 = last block comes from cur_h4[]
+    uint use_ln;     // 1 = apply RMSNorm * gamma4[] to output
+} pc;
+
+shared float s_sq[8];
+shared float s_dq[8];
+shared float s_score[16];
+shared float s_inv_rms[16];
+shared float s_out_ir;
+shared vec4 s_mix4[576]; // 2304 floats = 9 KB LDS
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+    uint h4 = pc.hidden >> 2;
+    float inv_sqrt_h = inversesqrt(float(pc.hidden));
+    float inv_h = 1.0 / float(pc.hidden);
+
+    // 1. Score each block (single pass vec4 reads + 1 barrier per block)
+    for (uint k = 0u; k < pc.num_blocks; ++k) {
+        bool is_cur = (pc.use_cur_h != 0u) && (k + 1u == pc.num_blocks);
+        uint base = k * h4;
+        float sum_sq = 0.0;
+        float dot_q = 0.0;
+        for (uint i = tid; i < h4; i += 256u) {
+            vec4 v = is_cur ? cur_h4[i] : blocks4[base + i];
+            vec4 q = query4[i];
+            sum_sq += dot(v, v);
+            dot_q += dot(v, q);
+        }
+        float w_sq = subgroupAdd(sum_sq);
+        float w_dq = subgroupAdd(dot_q);
+        if (lane == 0u) {
+            s_sq[wave] = w_sq;
+            s_dq[wave] = w_dq;
+        }
+        barrier();
+        if (wave == 0u) {
+            float tsq = subgroupAdd((lane < 8u) ? s_sq[lane] : 0.0);
+            float tdq = subgroupAdd((lane < 8u) ? s_dq[lane] : 0.0);
+            if (lane == 0u) {
+                float ir = inversesqrt(tsq * inv_h + pc.eps);
+                s_inv_rms[k] = ir;
+                s_score[k] = tdq * ir * inv_sqrt_h;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float m = -1e30;
+        for (uint k = 0u; k < pc.num_blocks; ++k) m = max(m, s_score[k]);
+        float s = 0.0;
+        for (uint k = 0u; k < pc.num_blocks; ++k) {
+            s_score[k] = exp(s_score[k] - m);
+            s += s_score[k];
+        }
+        float inv_s = 1.0 / max(s, 1e-12);
+        for (uint k = 0u; k < pc.num_blocks; ++k) {
+            float w = s_score[k] * inv_s;
+            if (pc.norm_vals != 0u) w *= s_inv_rms[k];
+            s_score[k] = w;
+        }
+    }
+    barrier();
+
+    // 2. Weighted mix into LDS (or direct output if use_ln == 0)
+    if (pc.use_ln == 0u) {
+        for (uint i = tid; i < h4; i += 256u) {
+            vec4 acc = vec4(0.0);
+            for (uint k = 0u; k < pc.num_blocks; ++k) {
+                bool is_cur = (pc.use_cur_h != 0u) && (k + 1u == pc.num_blocks);
+                vec4 v = is_cur ? cur_h4[i] : blocks4[k * h4 + i];
+                acc = fma(vec4(s_score[k]), v, acc);
+            }
+            out4[i] = acc;
+        }
+        return;
+    }
+
+    float osq = 0.0;
+    for (uint i = tid; i < h4; i += 256u) {
+        vec4 acc = vec4(0.0);
+        for (uint k = 0u; k < pc.num_blocks; ++k) {
+            bool is_cur = (pc.use_cur_h != 0u) && (k + 1u == pc.num_blocks);
+            vec4 v = is_cur ? cur_h4[i] : blocks4[k * h4 + i];
+            acc = fma(vec4(s_score[k]), v, acc);
+        }
+        s_mix4[i] = acc;
+        osq += dot(acc, acc);
+    }
+    float wosq = subgroupAdd(osq);
+    if (lane == 0u) s_sq[wave] = wosq;
+    barrier();
+    if (wave == 0u) {
+        float tot = subgroupAdd((lane < 8u) ? s_sq[lane] : 0.0);
+        if (lane == 0u) s_out_ir = inversesqrt(tot * inv_h + pc.eps);
+    }
+    barrier();
+
+    float oir = s_out_ir;
+    for (uint i = tid; i < h4; i += 256u) {
+        out4[i] = (s_mix4[i] * oir) * gamma4[i];
+    }
+}

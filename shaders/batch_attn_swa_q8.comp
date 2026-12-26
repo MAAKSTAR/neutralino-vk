@@ -1,0 +1,283 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+
+// GQA-3 4-wave RDNA3 WMMA Flash-Attention reading Q8_0 (g32) ring KV cache (v2).
+// - Shares each K/V tile across all 3 Q heads in a KV group -> 3x LESS DRAM READS!
+// - Waves 0,1,2 compute Q[0..2]@K^T IN PARALLEL (3x faster score GEMM vs single wave!)
+// - Skips rel_proj/rel_feat math completely outside rel_extent (~94% of tiles at 15K+)
+// - 31.1 KB LDS (< 32 KB cliff -> 2 WGs/CU on Radeon 760M!)
+// Dispatch: (num_kv_heads, div_ceil(T, 16), 1).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer KQBuf { uint k_q[]; };
+layout(std430, binding = 2) readonly buffer KScBuf { float16_t k_sc[]; };
+layout(std430, binding = 3) readonly buffer VQBuf { uint v_q[]; };
+layout(std430, binding = 4) readonly buffer VScBuf { float16_t v_sc[]; };
+layout(std430, binding = 5) readonly buffer SinkBuf { float sink[]; };
+layout(std430, binding = 6) readonly buffer RelProjBuf { vec4 rproj4[]; };
+layout(std430, binding = 7) readonly buffer RelFeatBuf { vec4 rfeat4[]; };
+layout(std430, binding = 8) writeonly buffer OutBuf { vec4 out4[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint start_pos;
+    uint is_local;
+    uint window_size;
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;     // 128
+    uint d_rel;        // 16
+    uint rel_extent;   // 1024
+    float attn_scale;
+    uint T;
+    uint ring_cap;
+} pc;
+
+const float LOG2E = 1.4426950408889634;
+const uint KS = 136u;
+
+shared float16_t s_Q[3][16u * KS];   // 13,056 B
+shared float16_t s_K[16u * KS];      //  4,352 B
+shared float16_t s_V[16u * KS];      //  4,352 B
+shared float     s_S[3][256];        //  3,072 B
+shared float16_t s_P[3][16u * 16u];  //  1,536 B
+shared float     s_m[3][16];         //    192 B
+shared float     s_l[3][16];         //    192 B
+shared float     s_al[3][16];        //    192 B
+shared float     s_O[4][256];        //  4,096 B
+// Total: 31,040 B (< 32 KB cliff!)
+
+vec4 unpack_q8(uint pk, float sc) {
+    return vec4(
+        float(bitfieldExtract(int(pk),  0, 8)),
+        float(bitfieldExtract(int(pk),  8, 8)),
+        float(bitfieldExtract(int(pk), 16, 8)),
+        float(bitfieldExtract(int(pk), 24, 8))
+    ) * sc;
+}
+
+void main() {
+    uint kv_h = gl_WorkGroupID.x;
+    uint qblk = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    if (kv_h >= pc.num_kv_heads) return;
+
+    uint t0 = qblk * 16u;
+    uint nq = pc.num_q_heads;
+    uint h0 = kv_h * 3u;
+    uint hd4 = pc.head_dim >> 2u; // 32
+    uint grp = lane >> 3u;
+    uint q_stride = pc.num_kv_heads * hd4;
+    uint sc_stride = pc.num_kv_heads * 4u;
+    uint q_off = kv_h * hd4 + lane;
+    uint sc_off = kv_h * 4u + grp;
+    float sc2 = pc.attn_scale * LOG2E;
+
+    // Load all 3 Q heads for this KV group into shared memory
+    for (uint g = 0u; g < 3u; ++g) {
+        uint h = h0 + g;
+        for (uint q = wave; q < 16u; q += 4u) {
+            uint tok = t0 + q;
+            uint dst = q * KS + lane * 4u;
+            if (tok < pc.T) {
+                vec4 qv = q4[(tok * nq + h) * hd4 + lane] * sc2;
+                s_Q[g][dst + 0u] = float16_t(qv.x); s_Q[g][dst + 1u] = float16_t(qv.y);
+                s_Q[g][dst + 2u] = float16_t(qv.z); s_Q[g][dst + 3u] = float16_t(qv.w);
+            } else {
+                s_Q[g][dst + 0u] = float16_t(0.0); s_Q[g][dst + 1u] = float16_t(0.0);
+                s_Q[g][dst + 2u] = float16_t(0.0); s_Q[g][dst + 3u] = float16_t(0.0);
+            }
+        }
+    }
+    if (tid < 48u) {
+        uint g = tid >> 4u;
+        uint qi = tid & 15u;
+        uint tok = t0 + qi;
+        if (tok < pc.T) {
+            s_m[g][qi] = sink[tok * nq + h0 + g] * LOG2E;
+            s_l[g][qi] = 1.0;
+        } else {
+            s_m[g][qi] = -1e30;
+            s_l[g][qi] = 1.0;
+        }
+    }
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> O0[3], O1[3];
+    O0[0] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    O0[1] = O0[0]; O0[2] = O0[0];
+    O1[0] = O0[0]; O1[1] = O0[0]; O1[2] = O0[0];
+
+    uint pos0 = pc.start_pos + t0;
+    uint max_valid_t = min(t0 + 15u, pc.T - 1u);
+    uint seq_len_max = pc.start_pos + max_valid_t + 1u;
+    uint win = (pc.is_local != 0u) ? pc.window_size : seq_len_max;
+    uint min_start_t = ((pos0 + 1u) > win) ? ((pos0 + 1u) - win) : 0u;
+    uint k_start = min_start_t & ~15u;
+
+    for (uint kt0 = k_start; kt0 < seq_len_max; kt0 += 16u) {
+        for (uint k = wave; k < 16u; k += 4u) {
+            uint kt = kt0 + k;
+            uint dst = k * KS + lane * 4u;
+            if (kt < seq_len_max) {
+                uint si = kt & (pc.ring_cap - 1u);
+                vec4 kv = unpack_q8(k_q[si * q_stride + q_off], float(k_sc[si * sc_stride + sc_off]));
+                vec4 vv = unpack_q8(v_q[si * q_stride + q_off], float(v_sc[si * sc_stride + sc_off]));
+                s_K[dst + 0u] = float16_t(kv.x); s_K[dst + 1u] = float16_t(kv.y);
+                s_K[dst + 2u] = float16_t(kv.z); s_K[dst + 3u] = float16_t(kv.w);
+                s_V[dst + 0u] = float16_t(vv.x); s_V[dst + 1u] = float16_t(vv.y);
+                s_V[dst + 2u] = float16_t(vv.z); s_V[dst + 3u] = float16_t(vv.w);
+            } else {
+                s_K[dst + 0u] = float16_t(0.0); s_K[dst + 1u] = float16_t(0.0);
+                s_K[dst + 2u] = float16_t(0.0); s_K[dst + 3u] = float16_t(0.0);
+                s_V[dst + 0u] = float16_t(0.0); s_V[dst + 1u] = float16_t(0.0);
+                s_V[dst + 2u] = float16_t(0.0); s_V[dst + 3u] = float16_t(0.0);
+            }
+        }
+        barrier();
+
+        // Waves 0, 1, 2 compute Q[0]@K^T, Q[1]@K^T, Q[2]@K^T IN PARALLEL!
+        if (wave < 3u) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> S =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            for (uint dd = 0u; dd < 128u; dd += 16u) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+                coopMatLoad(A, s_Q[wave], dd, KS, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B, s_K, dd, KS, gl_CooperativeMatrixLayoutColumnMajor);
+                S = coopMatMulAdd(A, B, S);
+            }
+            coopMatStore(S, s_S[wave], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+
+        uint q_st_max = (pc.is_local != 0u && pos0 + 16u > pc.window_size) ? (pos0 + 16u - pc.window_size) : 0u;
+        bool full_unmasked = (kt0 >= q_st_max) && (kt0 + 15u <= pos0) && (t0 + 15u < pc.T);
+        bool has_rel = (int(pos0 + 15u) - int(kt0) >= 0) && (int(pos0) - int(kt0 + 15u) < int(pc.rel_extent));
+
+        if (tid < 48u) {
+            uint g = tid >> 4u;
+            uint qi = tid & 15u;
+            uint tok = t0 + qi;
+            float m_old = s_m[g][qi];
+            float m_new = m_old;
+            float sc_row[16];
+            if (full_unmasked && !has_rel) {
+                // Fast path: 90%+ of tiles at 15K+ context — zero masks, zero rel_bias!
+                uint sb = qi * 16u;
+                for (uint k = 0u; k < 16u; ++k) {
+                    float val = s_S[g][sb + k];
+                    sc_row[k] = val;
+                    m_new = max(m_new, val);
+                }
+            } else if (tok < pc.T) {
+                uint q_pos = pos0 + qi;
+                uint q_seq = q_pos + 1u;
+                uint q_st = (pc.is_local != 0u && q_seq > pc.window_size) ? (q_seq - pc.window_size) : 0u;
+                vec4 rf0 = vec4(0.0), rf1 = vec4(0.0), rf2 = vec4(0.0), rf3 = vec4(0.0);
+                if (has_rel) {
+                    uint rfb = (tok * nq + h0 + g) * 4u;
+                    rf0 = rfeat4[rfb + 0u]; rf1 = rfeat4[rfb + 1u];
+                    rf2 = rfeat4[rfb + 2u]; rf3 = rfeat4[rfb + 3u];
+                }
+                uint sb = qi * 16u;
+                for (uint k = 0u; k < 16u; ++k) {
+                    uint kt = kt0 + k;
+                    float val = -1e30;
+                    if (kt >= q_st && kt <= q_pos) {
+                        val = s_S[g][sb + k];
+                        if (has_rel) {
+                            uint d = q_pos - kt;
+                            if (d < pc.rel_extent) {
+                                uint rp = d * 4u;
+                                float rb = dot(rproj4[rp + 0u], rf0) + dot(rproj4[rp + 1u], rf1)
+                                         + dot(rproj4[rp + 2u], rf2) + dot(rproj4[rp + 3u], rf3);
+                                val += rb * LOG2E;
+                            }
+                        }
+                        m_new = max(m_new, val);
+                    }
+                    sc_row[k] = val;
+                }
+            } else {
+                for (uint k = 0u; k < 16u; ++k) sc_row[k] = -1e30;
+            }
+            float al = exp2(m_old - m_new);
+            float lsum = s_l[g][qi] * al;
+            uint pb = qi * 16u;
+            for (uint k = 0u; k < 16u; ++k) {
+                float p = (sc_row[k] > -1e20) ? exp2(sc_row[k] - m_new) : 0.0;
+                lsum += p;
+                s_P[g][pb + k] = float16_t(p);
+            }
+            s_m[g][qi] = m_new;
+            s_l[g][qi] = lsum;
+            s_al[g][qi] = al;
+        }
+        barrier();
+
+        // Load V0, V1 ONCE and reuse across all 3 Q heads!
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> V0, V1;
+        coopMatLoad(V0, s_V, (wave * 32u +  0u), KS, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(V1, s_V, (wave * 32u + 16u), KS, gl_CooperativeMatrixLayoutRowMajor);
+
+        for (uint g = 0u; g < 3u; ++g) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> P;
+            coopMatLoad(P, s_P[g], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> d0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> d1 = d0;
+            d0 = coopMatMulAdd(P, V0, d0);
+            d1 = coopMatMulAdd(P, V1, d1);
+
+            coopMatStore(O0[g], s_O[wave], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint i = lane; i < 256u; i += 32u) s_O[wave][i] *= s_al[g][i >> 4u];
+            coopMatLoad(O0[g], s_O[wave], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            O0[g] += d0;
+
+            coopMatStore(O1[g], s_O[wave], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint i = lane; i < 256u; i += 32u) s_O[wave][i] *= s_al[g][i >> 4u];
+            coopMatLoad(O1[g], s_O[wave], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            O1[g] += d1;
+        }
+        barrier();
+    }
+
+    if (tid < 48u) {
+        uint g = tid >> 4u;
+        uint qi = tid & 15u;
+        s_l[g][qi] = 1.0 / max(s_l[g][qi], 1e-12);
+    }
+    barrier();
+
+    for (uint g = 0u; g < 3u; ++g) {
+        uint h = h0 + g;
+        coopMatStore(O0[g], s_O[wave], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint i = lane; i < 64u; i += 32u) {
+            uint q = i >> 2u;
+            uint tok = t0 + q;
+            if (tok < pc.T) {
+                uint d4 = wave * 8u + (i & 3u);
+                float invl = s_l[g][q];
+                uint b = q * 16u + (i & 3u) * 4u;
+                out4[(tok * nq + h) * hd4 + d4] = vec4(s_O[wave][b], s_O[wave][b+1u], s_O[wave][b+2u], s_O[wave][b+3u]) * invl;
+            }
+        }
+        coopMatStore(O1[g], s_O[wave], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint i = lane; i < 64u; i += 32u) {
+            uint q = i >> 2u;
+            uint tok = t0 + q;
+            if (tok < pc.T) {
+                uint d4 = wave * 8u + 4u + (i & 3u);
+                float invl = s_l[g][q];
+                uint b = q * 16u + (i & 3u) * 4u;
+                out4[(tok * nq + h) * hd4 + d4] = vec4(s_O[wave][b], s_O[wave][b+1u], s_O[wave][b+2u], s_O[wave][b+3u]) * invl;
+            }
+        }
+    }
+}

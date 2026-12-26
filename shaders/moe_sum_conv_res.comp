@@ -1,0 +1,45 @@
+#version 460
+
+// Fused MoE weighted sum + post-MLP causal k=4 sconv + residual add:
+//   cur = sum_s top_wt[s] * dn[s * hidden + i]
+//   conv = s0*w0 + s1*w1 + s2*w2 + cur*w3
+//   h[i] += (conv + cur) * rsqrt(5)
+// Eliminates 2 dispatches and 2 full-GPU barriers per pass (= 96 dispatches + 96 barriers/tok!).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer DnBuf { float dn[]; };
+layout(std430, binding = 1) readonly buffer TopWtBuf { float top_wt[]; };
+layout(std430, binding = 2) readonly buffer WeightBuf { float w[]; };
+layout(std430, binding = 3) buffer StateBuf { float state[]; };
+layout(std430, binding = 4) buffer HBuf { float h[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint hidden; // 2304
+    uint top_k;  // 8
+} pc;
+
+shared float s_wt[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < pc.top_k) s_wt[tid] = top_wt[tid];
+    barrier();
+    uint i = gl_WorkGroupID.x * 256u + tid;
+    if (i >= pc.hidden) return;
+
+    float cur = 0.0;
+    for (uint s = 0u; s < pc.top_k; ++s) {
+        cur = fma(s_wt[s], dn[s * pc.hidden + i], cur);
+    }
+    uint sb = i * 3u;
+    uint wb = i * 4u;
+    float s0 = state[sb + 0u];
+    float s1 = state[sb + 1u];
+    float s2 = state[sb + 2u];
+    float conv = fma(s0, w[wb + 0u], fma(s1, w[wb + 1u], fma(s2, w[wb + 2u], cur * w[wb + 3u])));
+    h[i] += (conv + cur) * inversesqrt(5.0);
+    state[sb + 0u] = s1;
+    state[sb + 1u] = s2;
+    state[sb + 2u] = cur;
+}

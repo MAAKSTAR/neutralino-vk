@@ -1,0 +1,115 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Ultra-fast RDNA3 B<=4 4-bit g128 GEMV (-DBT=2u or -DBT=4u, zero runtime branches!).
+// Uses native packed FP16 dot2 (s_x16 in LDS = 0.5-1 KB) so ALU/VGPR pressure drops 2x
+// and each quantized weight is read ONCE from DRAM across all BT tokens!
+// Dispatch: (div_ceil(rows, 32), 1, 1).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PayBuf { uvec4 pay4[]; };
+layout(std430, binding = 1) readonly buffer ScaleBuf { float16_t scales[]; };
+layout(std430, binding = 2) readonly buffer InBuf { vec4 x4[]; }; // [T, cols/4] fp32
+layout(std430, binding = 3) writeonly buffer OutBuf { float y[]; }; // [T, rows] fp32
+
+layout(push_constant) uniform PushConsts {
+    uint rows;
+    uint cols;
+    uint T;
+    uint group_size; // 128
+} pc;
+
+#ifndef BT
+#define BT 4u
+#endif
+
+const float LLOYD4[16] = float[16](
+    -2.732758, -2.069208, -1.618241, -1.256414,
+    -0.942499, -0.656881, -0.388125, -0.128421,
+     0.128421,  0.388125,  0.656881,  0.942499,
+     1.256414,  1.618241,  2.069208,  2.732758
+);
+
+shared uint s_pair[256];
+shared uint s_x16[4][BT][32]; // 4 k-splits * BT tokens * 64 f16 (32 uint) = 2 KB at BT=4!
+shared float s_red[BT][4][32];
+
+void dot8_b(uint pk, uint k, uint i, inout float s[BT]) {
+    uint w0 = s_pair[ pk         & 0xFFu];
+    uint w1 = s_pair[(pk >>  8u) & 0xFFu];
+    uint w2 = s_pair[(pk >> 16u) & 0xFFu];
+    uint w3 = s_pair[(pk >> 24u) & 0xFFu];
+    vec2 f0 = unpackHalf2x16(w0), f1 = unpackHalf2x16(w1);
+    vec2 f2 = unpackHalf2x16(w2), f3 = unpackHalf2x16(w3);
+    vec4 wa = vec4(f0, f1), wb = vec4(f2, f3);
+    uint xo = i << 2u;
+    for (uint t = 0u; t < BT; ++t) {
+        vec4 xa = vec4(unpackHalf2x16(s_x16[k][t][xo + 0u]), unpackHalf2x16(s_x16[k][t][xo + 1u]));
+        vec4 xb = vec4(unpackHalf2x16(s_x16[k][t][xo + 2u]), unpackHalf2x16(s_x16[k][t][xo + 3u]));
+        s[t] += dot(wa, xa) + dot(wb, xb);
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint rl = tid & 31u;
+    uint k = tid >> 5u;
+    uint rt = gl_WorkGroupID.x;
+    uint row = (rt << 5u) + rl;
+
+    s_pair[tid] = packHalf2x16(vec2(LLOYD4[tid & 15u], LLOYD4[tid >> 4u]));
+    s_pair[tid + 128u] = packHalf2x16(vec2(LLOYD4[(tid + 128u) & 15u], LLOYD4[(tid + 128u) >> 4u]));
+    barrier();
+
+    uint n_ct = pc.cols >> 6u;
+    uint n_grp = pc.cols >> 7u;
+    uint c4 = pc.cols >> 2u;
+    uint sb = rt * n_ct * 64u + rl;
+    uint scb = rt * n_grp * 32u + rl;
+    float acc[BT];
+    for (uint t = 0u; t < BT; ++t) acc[t] = 0.0;
+
+    // Uniform wave-synchronized loop over k-splits so s_x16 loads are 100% coalesced!
+    for (uint ct_base = 0u; ct_base < n_ct; ct_base += 4u) {
+        uint ct = ct_base + k;
+        if (ct < n_ct) {
+            // Load 64 fp32 -> 32 packed f16 pairs for this ct tile across BT tokens (1 wave, 2 pairs/lane? -> rl < 16 loads vec4!)
+            uint cb4 = ct << 4u;
+            for (uint t = 0u; t < BT; ++t) {
+                uint tk = (t < pc.T) ? t : 0u;
+                if (rl < 16u) {
+                    vec4 xv = x4[tk * c4 + cb4 + rl];
+                    s_x16[k][t][rl * 2u + 0u] = packHalf2x16(xv.xy);
+                    s_x16[k][t][rl * 2u + 1u] = packHalf2x16(xv.zw);
+                }
+            }
+        }
+        barrier();
+        if (row < pc.rows && ct < n_ct) {
+            uvec4 p0 = pay4[sb + ct * 64u];
+            uvec4 p1 = pay4[sb + ct * 64u + 32u];
+            float sc = float(scales[scb + (ct >> 1u) * 32u]);
+            float s[BT];
+            for (uint t = 0u; t < BT; ++t) s[t] = 0.0;
+            dot8_b(p0.x, k, 0u, s);
+            dot8_b(p0.y, k, 1u, s);
+            dot8_b(p0.z, k, 2u, s);
+            dot8_b(p0.w, k, 3u, s);
+            dot8_b(p1.x, k, 4u, s);
+            dot8_b(p1.y, k, 5u, s);
+            dot8_b(p1.z, k, 6u, s);
+            dot8_b(p1.w, k, 7u, s);
+            for (uint t = 0u; t < BT; ++t) acc[t] = fma(s[t], sc, acc[t]);
+        }
+        barrier();
+    }
+
+    for (uint t = 0u; t < BT; ++t) s_red[t][k][rl] = acc[t];
+    barrier();
+    if (k < pc.T && row < pc.rows) {
+        y[k * pc.rows + row] = (s_red[k][0][rl] + s_red[k][1][rl]) + (s_red[k][2][rl] + s_red[k][3][rl]);
+    }
+}

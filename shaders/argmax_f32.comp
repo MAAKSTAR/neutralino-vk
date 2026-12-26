@@ -1,0 +1,55 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Single-WG GPU argmax over logits[0..n-1] (eliminates scanning 800 KB of uncached logits on CPU!).
+// Writes out_res[0] = best_idx (uint), out_res[1] = floatBitsToUint(best_val).
+// Dispatch: (1, 1, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer LogitsBuf { float logits[]; };
+layout(std430, binding = 1) writeonly buffer OutBuf { uint out_res[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint n; // 200058
+} pc;
+
+shared float s_wv[8];
+shared uint s_wi[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+
+    float bv = -1e30;
+    uint bi = 0u;
+    for (uint i = tid; i < pc.n; i += 256u) {
+        float v = logits[i];
+        if (v > bv && !(isnan(v) || isinf(v))) {
+            bv = v;
+            bi = i;
+        }
+    }
+
+    float wm = subgroupMax(bv);
+    uint wi = subgroupMin((bv == wm) ? bi : 0xFFFFFFFFu);
+    if (lane == 0u) {
+        s_wv[wave] = wm;
+        s_wi[wave] = wi;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float gv = s_wv[0];
+        uint gi = s_wi[0];
+        for (uint w = 1u; w < 8u; ++w) {
+            if (s_wv[w] > gv || (s_wv[w] == gv && s_wi[w] < gi)) {
+                gv = s_wv[w];
+                gi = s_wi[w];
+            }
+        }
+        out_res[0] = gi;
+        out_res[1] = floatBitsToUint(gv);
+    }
+}

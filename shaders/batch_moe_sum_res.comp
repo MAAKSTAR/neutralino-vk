@@ -1,0 +1,72 @@
+#version 460
+
+// Fully parallelized batched MoE weighted sum + post-MLP causal k=4 sconv + residual add.
+// phase=0: compute all T tokens in parallel reading `state` read-only.
+// phase=1: update `state[0..2]` from last 3 tokens (race-free).
+// Dispatch phase=0: (div_ceil(hidden, 256), div_ceil(T, 8), 1).
+// Dispatch phase=1: (div_ceil(hidden, 256), 1, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer DnBuf { float dn[]; };
+layout(std430, binding = 1) readonly buffer TopWtBuf { float top_wt[]; };
+layout(std430, binding = 2) readonly buffer WeightBuf { float w[]; };
+layout(std430, binding = 3) buffer StateBuf { float state[]; };
+layout(std430, binding = 4) buffer HBuf { float h[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint hidden;
+    uint top_k;
+    uint T;
+    uint phase;
+} pc;
+
+float moe_sum_at(uint t, uint i) {
+    uint db = (t * pc.top_k) * pc.hidden + i;
+    uint wtb = t * pc.top_k;
+    float cur = 0.0;
+    for (uint s = 0u; s < pc.top_k; ++s) {
+        cur = fma(top_wt[wtb + s], dn[db + s * pc.hidden], cur);
+    }
+    return cur;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.hidden) return;
+    uint sb = i * 3u;
+
+    if (pc.phase == 1u) {
+        if (pc.T >= 3u) {
+            state[sb + 0u] = moe_sum_at(pc.T - 3u, i);
+            state[sb + 1u] = moe_sum_at(pc.T - 2u, i);
+            state[sb + 2u] = moe_sum_at(pc.T - 1u, i);
+        } else {
+            float s0 = state[sb + 0u], s1 = state[sb + 1u], s2 = state[sb + 2u];
+            for (uint t = 0u; t < pc.T; ++t) {
+                float cur = moe_sum_at(t, i);
+                s0 = s1; s1 = s2; s2 = cur;
+            }
+            state[sb + 0u] = s0; state[sb + 1u] = s1; state[sb + 2u] = s2;
+        }
+        return;
+    }
+
+    uint wb = i * 4u;
+    float w0 = w[wb + 0u], w1 = w[wb + 1u], w2 = w[wb + 2u], w3 = w[wb + 3u];
+    float st0 = state[sb + 0u], st1 = state[sb + 1u], st2 = state[sb + 2u];
+    float r5 = inversesqrt(5.0);
+
+    uint t0 = gl_WorkGroupID.y * 8u;
+    uint t1 = min(pc.T, t0 + 8u);
+    // Sliding window across this WG's 8-token slice so each moe_sum_at is computed once!
+    float s0 = (t0 >= 3u) ? moe_sum_at(t0 - 3u, i) : ((t0 == 0u) ? st0 : ((t0 == 1u) ? st1 : st2));
+    float s1 = (t0 >= 2u) ? moe_sum_at(t0 - 2u, i) : ((t0 == 0u) ? st1 : st2);
+    float s2 = (t0 >= 1u) ? moe_sum_at(t0 - 1u, i) : st2;
+    for (uint t = t0; t < t1; ++t) {
+        float cur = moe_sum_at(t, i);
+        float conv = fma(s0, w0, fma(s1, w1, fma(s2, w2, cur * w3)));
+        h[t * pc.hidden + i] += (conv + cur) * r5;
+        s0 = s1; s1 = s2; s2 = cur;
+    }
+}

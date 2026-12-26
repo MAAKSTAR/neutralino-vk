@@ -1,0 +1,195 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Ultra-fast RDNA3 wave32 batched 8-expert MoE VQ GEMV (256 rows/WG, exact 9 WGs/expert!).
+// - Interleaved 16 KB pre-rotated s_lut_r[4096] + 128 B s_nm16[16] sign table (eliminates ALL rotate & sign ALU!).
+// - VOP3P u16vec2 hash16 + v_xad_u32 + v_dot4_i32_iu8 + ds_read_b64/b128.
+// - Dispatch: (div_ceil(rows, 256), top_k, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PayBuf { uint pay[]; };
+layout(std430, binding = 1) readonly buffer ScaleBuf { float16_t scales[]; };
+layout(std430, binding = 2) readonly buffer MetaBuf { uvec4 meta[]; };
+layout(std430, binding = 3) readonly buffer TopIdxBuf { uint top_idx[]; };
+layout(std430, binding = 4) readonly buffer LutBuf { uint lut_i8_packed[]; };
+layout(std430, binding = 5) readonly buffer InBuf { uvec4 x_i8_4[]; };
+layout(std430, binding = 6) writeonly buffer OutBuf { float y[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint rows;
+    uint cols;
+    uint is_down;
+    uint x_per_slot;
+    uint scale_stride;
+} pc;
+
+shared uint s_lut_r[4096];  // 16 KB LDS: 4 byte-rotations interleaved per codeword
+shared uvec4 s_xi8_4[144];  // 2304 int8 -> 144 uvec4
+shared uvec2 s_nm16[16];    // 128 B LDS: (neg_mask, +1 carry) for all 16 4-bit sign combos
+
+u16vec2 h16_p2(u16vec2 s) {
+    s = (s ^ (s >> u16vec2(8))) * u16vec2(0x88B5);
+    s = (s ^ (s >> u16vec2(7))) * u16vec2(0xDB2D);
+    return s ^ (s >> u16vec2(9));
+}
+
+int dp4_pair(uint wa, uint wb, uint sh, uvec4 x4) {
+    u16vec2 ha = h16_p2(u16vec2(uint16_t(wa >> 16u), uint16_t(wa >> sh)));
+    u16vec2 hb = h16_p2(u16vec2(uint16_t(wb >> 16u), uint16_t(wb >> sh)));
+    uint h0 = uint(ha.x), h1 = uint(ha.y), h2 = uint(hb.x), h3 = uint(hb.y);
+    uint p0 = s_lut_r[((h0 & 0x3FFu) << 2u) | (h0 >> 14u)];
+    uint p1 = s_lut_r[((h1 & 0x3FFu) << 2u) | (h1 >> 14u)];
+    uint p2 = s_lut_r[((h2 & 0x3FFu) << 2u) | (h2 >> 14u)];
+    uint p3 = s_lut_r[((h3 & 0x3FFu) << 2u) | (h3 >> 14u)];
+    uvec2 nm0 = s_nm16[(h0 >> 10u) & 0xFu];
+    uvec2 nm1 = s_nm16[(h1 >> 10u) & 0xFu];
+    uvec2 nm2 = s_nm16[(h2 >> 10u) & 0xFu];
+    uvec2 nm3 = s_nm16[(h3 >> 10u) & 0xFu];
+    int a = dotPacked4x8EXT(int(p0), int((x4.x ^ nm0.x) + nm0.y));
+    a    += dotPacked4x8EXT(int(p1), int((x4.y ^ nm1.x) + nm1.y));
+    a    += dotPacked4x8EXT(int(p2), int((x4.z ^ nm2.x) + nm2.y));
+    a    += dotPacked4x8EXT(int(p3), int((x4.w ^ nm3.x) + nm3.y));
+    return a;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 256u + tid;
+    uint slot = gl_WorkGroupID.y;
+    uint exp_id = top_idx[slot];
+    uvec4 m = meta[exp_id];
+    uint bits = (pc.is_down == 0u) ? m.x : m.y;
+#ifdef SPEC_RATE
+    if (bits != uint(SPEC_RATE)) return;
+#endif
+    uint xslot = (pc.x_per_slot != 0u) ? (slot * 145u) : 0u;
+    for (uint i = tid; i < 1024u; i += 256u) {
+        uint v = lut_i8_packed[i];
+        s_lut_r[i * 4u + 0u] = v;
+        s_lut_r[i * 4u + 1u] = (v >>  8u) | (v << 24u);
+        s_lut_r[i * 4u + 2u] = (v >> 16u) | (v << 16u);
+        s_lut_r[i * 4u + 3u] = (v >> 24u) | (v <<  8u);
+    }
+    uint n16 = pc.cols >> 4;
+    for (uint i = tid; i < n16; i += 256u) s_xi8_4[i] = x_i8_4[xslot + i];
+    if (tid < 16u) {
+        uint mm = (tid * 0x00204081u) & 0x01010101u;
+        s_nm16[tid] = uvec2((mm << 8u) - mm, mm);
+    }
+    barrier();
+
+    if (row >= pc.rows) return;
+    uint word_base = ((pc.is_down == 0u) ? m.z : m.w) >> 2;
+    uint rt = row >> 5;
+    uint rl = row & 31u;
+    uint n_ct = pc.cols >> 6;
+    uint rt_word_base = word_base + rt * n_ct * (16u * bits);
+    int acc = 0;
+
+#if !defined(SPEC_RATE) || SPEC_RATE == 4
+#ifndef SPEC_RATE
+    if (bits == 4u) {
+#else
+    {
+#endif
+        uint prev = 0u;
+        uint lb = rt_word_base + rl * 2u;
+        for (uint ct = 0u; ct < n_ct; ++ct, lb += 64u) {
+            uint w0 = pay[lb], w1 = pay[lb + 1u];
+            uint cb = ct << 2;
+            acc += dp4_pair((prev << 20u) | (w0 >> 12u), (prev << 28u) | (w0 >>  4u), 12u, s_xi8_4[cb + 0u]);
+            acc += dp4_pair((w0   <<  4u) | (w1 >> 28u), (w0   << 12u) | (w1 >> 20u), 12u, s_xi8_4[cb + 1u]);
+            acc += dp4_pair((w0   << 20u) | (w1 >> 12u), (w0   << 28u) | (w1 >>  4u), 12u, s_xi8_4[cb + 2u]);
+            acc += dp4_pair( w1   <<  4u,                 w1   << 12u,                12u, s_xi8_4[cb + 3u]);
+            prev = w1;
+        }
+    }
+#endif
+#if !defined(SPEC_RATE) || SPEC_RATE == 8
+#ifndef SPEC_RATE
+    else if (bits == 8u) {
+#else
+    {
+#endif
+        uint prev = 0u;
+        uint lb = rt_word_base + rl * 4u;
+        for (uint ct = 0u; ct < n_ct; ++ct, lb += 128u) {
+            uint w0 = pay[lb], w1 = pay[lb + 1u], w2 = pay[lb + 2u], w3 = pay[lb + 3u];
+            uint cb = ct << 2;
+            acc += dp4_pair((prev << 24u) | (w0 >>  8u), (w0 <<  8u) | (w1 >> 24u), 8u, s_xi8_4[cb + 0u]);
+            acc += dp4_pair((w0   << 24u) | (w1 >>  8u), (w1 <<  8u) | (w2 >> 24u), 8u, s_xi8_4[cb + 1u]);
+            acc += dp4_pair((w1   << 24u) | (w2 >>  8u), (w2 <<  8u) | (w3 >> 24u), 8u, s_xi8_4[cb + 2u]);
+            acc += dp4_pair((w2   << 24u) | (w3 >>  8u),  w3 <<  8u,                8u, s_xi8_4[cb + 3u]);
+            prev = w3;
+        }
+    }
+#endif
+#if !defined(SPEC_RATE) || SPEC_RATE == 6
+#ifndef SPEC_RATE
+    else if (bits == 6u) {
+#else
+    {
+#endif
+        uint prev = 0u;
+        uint sb = rt_word_base;
+        for (uint ct = 0u; ct < n_ct; ++ct, sb += 96u) {
+            uint w0 = pay[sb + rl * 2u], w1 = pay[sb + rl * 2u + 1u], w2 = pay[sb + 64u + rl];
+            uint cb = ct << 2;
+            acc += dp4_pair((prev << 22u) | (w0 >> 10u), (w0 <<  2u) | (w1 >> 30u), 10u, s_xi8_4[cb + 0u]);
+            acc += dp4_pair((w0   << 14u) | (w1 >> 18u), (w0 << 26u) | (w1 >>  6u), 10u, s_xi8_4[cb + 1u]);
+            acc += dp4_pair((w1   <<  6u) | (w2 >> 26u), (w1 << 18u) | (w2 >> 14u), 10u, s_xi8_4[cb + 2u]);
+            acc += dp4_pair((w1   << 30u) | (w2 >>  2u),  w2 << 10u,                10u, s_xi8_4[cb + 3u]);
+            prev = w2;
+        }
+    }
+#endif
+#if !defined(SPEC_RATE) || SPEC_RATE == 5
+#ifndef SPEC_RATE
+    else if (bits == 5u) {
+#else
+    {
+#endif
+        uint prev = 0u, ps = (rl & 1u) * 16u, pi = rl >> 1;
+        uint sb = rt_word_base;
+        for (uint ct = 0u; ct < n_ct; ++ct, sb += 80u) {
+            uint w0 = pay[sb + rl * 2u], w1 = pay[sb + rl * 2u + 1u];
+            uint p16 = (pay[sb + 64u + pi] >> ps) & 0xFFFFu, w2 = p16 << 16u;
+            uint cb = ct << 2;
+            acc += dp4_pair((prev << 21u) | (w0 >> 11u), (prev << 31u) | (w0 >>  1u), 11u, s_xi8_4[cb + 0u]);
+            acc += dp4_pair((w0   <<  9u) | (w1 >> 23u), (w0   << 19u) | (w1 >> 13u), 11u, s_xi8_4[cb + 1u]);
+            acc += dp4_pair((w0   << 29u) | (w1 >>  3u), (w1   <<  7u) | (w2 >> 25u), 11u, s_xi8_4[cb + 2u]);
+            acc += dp4_pair((w1   << 17u) | (w2 >> 15u), (w1   << 27u) | (w2 >>  5u), 11u, s_xi8_4[cb + 3u]);
+            prev = (w1 << 16u) | p16;
+        }
+    }
+#endif
+#if !defined(SPEC_RATE) || SPEC_RATE == 7
+#ifndef SPEC_RATE
+    else {
+#else
+    {
+#endif
+        uint prev = 0u, ps = (rl & 1u) * 16u, pi = rl >> 1;
+        uint sb = rt_word_base;
+        for (uint ct = 0u; ct < n_ct; ++ct, sb += 112u) {
+            uint w0 = pay[sb + rl * 2u], w1 = pay[sb + rl * 2u + 1u], w2 = pay[sb + 64u + rl];
+            uint p16 = (pay[sb + 96u + pi] >> ps) & 0xFFFFu, w3 = p16 << 16u;
+            uint cb = ct << 2;
+            acc += dp4_pair((prev << 23u) | (w0 >>  9u), (w0 <<  5u) | (w1 >> 27u), 9u, s_xi8_4[cb + 0u]);
+            acc += dp4_pair((w0   << 19u) | (w1 >> 13u), (w1 <<  1u) | (w2 >> 31u), 9u, s_xi8_4[cb + 1u]);
+            acc += dp4_pair((w1   << 15u) | (w2 >> 17u), (w1 << 29u) | (w2 >>  3u), 9u, s_xi8_4[cb + 2u]);
+            acc += dp4_pair((w2   << 11u) | (w3 >> 21u), (w2 << 25u) | (w3 >>  7u), 9u, s_xi8_4[cb + 3u]);
+            prev = (w2 << 16u) | p16;
+        }
+    }
+#endif
+
+    float x_deq = uintBitsToFloat(x_i8_4[xslot + 144u].x);
+    float sc = float(scales[exp_id * pc.scale_stride + row]) * (1.0 / 32.0) * x_deq;
+    y[slot * pc.rows + row] = float(acc) * sc;
+}

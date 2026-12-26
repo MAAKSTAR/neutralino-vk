@@ -1,0 +1,216 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Flash-Decoding GQA-3 Q8_0 (v3): SPLIT_K=32 (1024 threads) OR SPLIT_K=24,
+// reusing s_acc[SPLIT_K][32] across the 3 Q heads -> fits comfortably in 16 KB LDS!
+#ifndef SPLIT_K
+#define SPLIT_K 32u
+#endif
+layout(local_size_x = SPLIT_K * 32u, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer KQBuf { uint k_q[]; };
+layout(std430, binding = 2) readonly buffer KScBuf { float16_t k_sc[]; };
+layout(std430, binding = 3) readonly buffer VQBuf { uint v_q[]; };
+layout(std430, binding = 4) readonly buffer VScBuf { float16_t v_sc[]; };
+layout(std430, binding = 5) readonly buffer SinkBuf { float sink[]; };
+layout(std430, binding = 6) readonly buffer RelBiasBuf { float r_b[]; };
+layout(std430, binding = 7) writeonly buffer OutBuf { vec4 out4[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint seq_len;
+    uint window_size;
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint rel_extent;
+    float attn_scale;
+    uint ring_cap;
+} pc;
+
+const float LOG2E = 1.4426950408889634;
+
+shared float s_m[3][SPLIT_K];
+shared float s_l[3][SPLIT_K];
+shared vec4  s_acc[SPLIT_K][32]; // reused across the 3 Q heads (16 KB max at SPLIT_K=32)
+
+vec4 unpack_q8(uint pk, float sc) {
+    return vec4(
+        float(bitfieldExtract(int(pk),  0, 8)),
+        float(bitfieldExtract(int(pk),  8, 8)),
+        float(bitfieldExtract(int(pk), 16, 8)),
+        float(bitfieldExtract(int(pk), 24, 8))
+    ) * sc;
+}
+
+void main() {
+    uint kv_h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    if (kv_h >= pc.num_kv_heads) return;
+
+    uint hd4 = pc.head_dim >> 2u;
+    uint h0 = kv_h * 3u;
+    uint grp = lane >> 3u;
+    float sc2 = pc.attn_scale * LOG2E;
+
+    vec4 q0 = q4[(h0 + 0u) * hd4 + lane] * sc2;
+    vec4 q1 = q4[(h0 + 1u) * hd4 + lane] * sc2;
+    vec4 q2 = q4[(h0 + 2u) * hd4 + lane] * sc2;
+
+    uint cur_pos = pc.seq_len - 1u;
+    uint start_t = (pc.seq_len > pc.window_size) ? (pc.seq_len - pc.window_size) : 0u;
+    uint no_rb_end = (pc.seq_len > pc.rel_extent) ? max(start_t, pc.seq_len - pc.rel_extent) : start_t;
+    uint rmask = pc.ring_cap - 1u;
+    uint q_stride = pc.num_kv_heads * hd4;
+    uint sc_stride = pc.num_kv_heads * 4u;
+    uint q_off = kv_h * hd4 + lane;
+    uint sc_off = kv_h * 4u + grp;
+    uint rb0 = (h0 + 0u) * pc.rel_extent;
+    uint rb1 = (h0 + 1u) * pc.rel_extent;
+    uint rb2 = (h0 + 2u) * pc.rel_extent;
+
+    float m0 = -1e30, m1 = -1e30, m2 = -1e30;
+    float l0 = 0.0,   l1 = 0.0,   l2 = 0.0;
+    if (wave == 0u) {
+        m0 = sink[h0 + 0u] * LOG2E; l0 = 1.0;
+        m1 = sink[h0 + 1u] * LOG2E; l1 = 1.0;
+        m2 = sink[h0 + 2u] * LOG2E; l2 = 1.0;
+    }
+    vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0);
+
+    uint step4 = SPLIT_K * 4u;
+    uint t_fast = start_t + wave * 4u;
+    for (; t_fast + 3u < no_rb_end; t_fast += step4) {
+        uint s0i = (t_fast + 0u) & rmask;
+        uint s1i = (t_fast + 1u) & rmask;
+        uint s2i = (t_fast + 2u) & rmask;
+        uint s3i = (t_fast + 3u) & rmask;
+
+        uint qi0 = s0i * q_stride + q_off; uint si0 = s0i * sc_stride + sc_off;
+        uint qi1 = s1i * q_stride + q_off; uint si1 = s1i * sc_stride + sc_off;
+        uint qi2 = s2i * q_stride + q_off; uint si2 = s2i * sc_stride + sc_off;
+        uint qi3 = s3i * q_stride + q_off; uint si3 = s3i * sc_stride + sc_off;
+
+        uint kq0 = k_q[qi0]; float ks0 = float(k_sc[si0]);
+        uint kq1 = k_q[qi1]; float ks1 = float(k_sc[si1]);
+        uint kq2 = k_q[qi2]; float ks2 = float(k_sc[si2]);
+        uint kq3 = k_q[qi3]; float ks3 = float(k_sc[si3]);
+
+        uint vq0 = v_q[qi0]; float vs0 = float(v_sc[si0]);
+        uint vq1 = v_q[qi1]; float vs1 = float(v_sc[si1]);
+        uint vq2 = v_q[qi2]; float vs2 = float(v_sc[si2]);
+        uint vq3 = v_q[qi3]; float vs3 = float(v_sc[si3]);
+
+        vec4 kv0 = unpack_q8(kq0, ks0);
+        vec4 kv1 = unpack_q8(kq1, ks1);
+        vec4 kv2 = unpack_q8(kq2, ks2);
+        vec4 kv3 = unpack_q8(kq3, ks3);
+
+        float d0_0 = subgroupAdd(dot(q0, kv0));
+        float d0_1 = subgroupAdd(dot(q0, kv1));
+        float d0_2 = subgroupAdd(dot(q0, kv2));
+        float d0_3 = subgroupAdd(dot(q0, kv3));
+        float d1_0 = subgroupAdd(dot(q1, kv0));
+        float d1_1 = subgroupAdd(dot(q1, kv1));
+        float d1_2 = subgroupAdd(dot(q1, kv2));
+        float d1_3 = subgroupAdd(dot(q1, kv3));
+        float d2_0 = subgroupAdd(dot(q2, kv0));
+        float d2_1 = subgroupAdd(dot(q2, kv1));
+        float d2_2 = subgroupAdd(dot(q2, kv2));
+        float d2_3 = subgroupAdd(dot(q2, kv3));
+
+        vec4 vv0 = unpack_q8(vq0, vs0);
+        vec4 vv1 = unpack_q8(vq1, vs1);
+        vec4 vv2 = unpack_q8(vq2, vs2);
+        vec4 vv3 = unpack_q8(vq3, vs3);
+
+        float mn0 = max(m0, max(max(d0_0, d0_1), max(d0_2, d0_3)));
+        float al0 = exp2(m0 - mn0);
+        float p00 = exp2(d0_0 - mn0), p01 = exp2(d0_1 - mn0), p02 = exp2(d0_2 - mn0), p03 = exp2(d0_3 - mn0);
+        l0 = fma(l0, al0, p00 + p01 + p02 + p03);
+        a0 = a0 * al0 + p00 * vv0 + p01 * vv1 + p02 * vv2 + p03 * vv3;
+        m0 = mn0;
+
+        float mn1 = max(m1, max(max(d1_0, d1_1), max(d1_2, d1_3)));
+        float al1 = exp2(m1 - mn1);
+        float p10 = exp2(d1_0 - mn1), p11 = exp2(d1_1 - mn1), p12 = exp2(d1_2 - mn1), p13 = exp2(d1_3 - mn1);
+        l1 = fma(l1, al1, p10 + p11 + p12 + p13);
+        a1 = a1 * al1 + p10 * vv0 + p11 * vv1 + p12 * vv2 + p13 * vv3;
+        m1 = mn1;
+
+        float mn2 = max(m2, max(max(d2_0, d2_1), max(d2_2, d2_3)));
+        float al2 = exp2(m2 - mn2);
+        float p20 = exp2(d2_0 - mn2), p21 = exp2(d2_1 - mn2), p22 = exp2(d2_2 - mn2), p23 = exp2(d2_3 - mn2);
+        l2 = fma(l2, al2, p20 + p21 + p22 + p23);
+        a2 = a2 * al2 + p20 * vv0 + p21 * vv1 + p22 * vv2 + p23 * vv3;
+        m2 = mn2;
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        uint t = t_fast + j;
+        if (t < no_rb_end) {
+            uint si = t & rmask;
+            uint qi = si * q_stride + q_off;
+            uint sci = si * sc_stride + sc_off;
+            vec4 kv = unpack_q8(k_q[qi], float(k_sc[sci]));
+            vec4 vv = unpack_q8(v_q[qi], float(v_sc[sci]));
+            float s0 = subgroupAdd(dot(q0, kv));
+            float s1 = subgroupAdd(dot(q1, kv));
+            float s2 = subgroupAdd(dot(q2, kv));
+            float mn0 = max(m0, s0), al0 = exp2(m0 - mn0), p0 = exp2(s0 - mn0);
+            l0 = fma(l0, al0, p0); a0 = a0 * al0 + p0 * vv; m0 = mn0;
+            float mn1 = max(m1, s1), al1 = exp2(m1 - mn1), p1 = exp2(s1 - mn1);
+            l1 = fma(l1, al1, p1); a1 = a1 * al1 + p1 * vv; m1 = mn1;
+            float mn2 = max(m2, s2), al2 = exp2(m2 - mn2), p2 = exp2(s2 - mn2);
+            l2 = fma(l2, al2, p2); a2 = a2 * al2 + p2 * vv; m2 = mn2;
+        }
+    }
+    for (uint t = no_rb_end + wave; t < pc.seq_len; t += SPLIT_K) {
+        uint si = t & rmask;
+        uint qi = si * q_stride + q_off;
+        uint sci = si * sc_stride + sc_off;
+        vec4 kv = unpack_q8(k_q[qi], float(k_sc[sci]));
+        vec4 vv = unpack_q8(v_q[qi], float(v_sc[sci]));
+        float s0 = subgroupAdd(dot(q0, kv));
+        float s1 = subgroupAdd(dot(q1, kv));
+        float s2 = subgroupAdd(dot(q2, kv));
+        uint dist = cur_pos - t;
+        s0 += r_b[rb0 + dist] * LOG2E;
+        s1 += r_b[rb1 + dist] * LOG2E;
+        s2 += r_b[rb2 + dist] * LOG2E;
+        float mn0 = max(m0, s0), al0 = exp2(m0 - mn0), p0 = exp2(s0 - mn0);
+        l0 = fma(l0, al0, p0); a0 = a0 * al0 + p0 * vv; m0 = mn0;
+        float mn1 = max(m1, s1), al1 = exp2(m1 - mn1), p1 = exp2(s1 - mn1);
+        l1 = fma(l1, al1, p1); a1 = a1 * al1 + p1 * vv; m1 = mn1;
+        float mn2 = max(m2, s2), al2 = exp2(m2 - mn2), p2 = exp2(s2 - mn2);
+        l2 = fma(l2, al2, p2); a2 = a2 * al2 + p2 * vv; m2 = mn2;
+    }
+
+    if (lane == 0u) {
+        s_m[0][wave] = m0; s_l[0][wave] = l0;
+        s_m[1][wave] = m1; s_l[1][wave] = l1;
+        s_m[2][wave] = m2; s_l[2][wave] = l2;
+    }
+
+    // Reduce each Q head sequentially reusing s_acc[SPLIT_K][32]
+    for (uint g = 0u; g < 3u; ++g) {
+        s_acc[wave][lane] = (g == 0u) ? a0 : ((g == 1u) ? a1 : a2);
+        barrier();
+        if (wave == 0u) {
+            float mg = s_m[g][0];
+            for (uint w = 1u; w < SPLIT_K; ++w) mg = max(mg, s_m[g][w]);
+            float lg = 0.0;
+            vec4 ag = vec4(0.0);
+            for (uint w = 0u; w < SPLIT_K; ++w) {
+                float e = exp2(s_m[g][w] - mg);
+                lg = fma(s_l[g][w], e, lg);
+                ag += s_acc[w][lane] * e;
+            }
+            out4[(h0 + g) * hd4 + lane] = ag * (1.0 / max(lg, 1e-12));
+        }
+        barrier();
+    }
+}

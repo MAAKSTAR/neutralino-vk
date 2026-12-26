@@ -1,0 +1,219 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Indirect sub-vocabulary tiered LM head for EAGLE-3 v2 / DFlare draft head.
+// Runs ONLY the 32,826 rows in vocab_ids (~25 MB total instead of ~155 MB full vocab!).
+// Dispatch: (div_ceil(count, 256), 1, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PayBuf { uint pay[]; };
+layout(std430, binding = 1) readonly buffer ScaleBuf { float16_t scales[]; };
+layout(std430, binding = 2) readonly buffer LutBuf { uint vocab_lut_i8[]; };
+layout(std430, binding = 3) readonly buffer RowListBuf { uint row_list[]; }; // tier-local row index
+layout(std430, binding = 4) readonly buffer SubListBuf { uint sub_list[]; }; // output index in [0..32826)
+layout(std430, binding = 5) readonly buffer InBuf { vec4 x4[]; };
+layout(std430, binding = 6) writeonly buffer OutBuf { float logits[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint count;
+    uint hidden;   // 2304
+    uint tier;     // 0=fp16, 1=q4 g128, 2=q3 g128, 3=8b VQ
+    float softcap; // 30.0
+} pc;
+
+const float LLOYD4[16] = float[16](
+    -2.732758, -2.069208, -1.618241, -1.256414,
+    -0.942499, -0.656881, -0.388125, -0.128421,
+     0.128421,  0.388125,  0.656881,  0.942499,
+     1.256414,  1.618241,  2.069208,  2.732758
+);
+
+const float LLOYD3[8] = float[8](
+    -2.151946, -1.343909, -0.756005, -0.245094,
+     0.245094,  0.756005,  1.343909,  2.151946
+);
+
+shared uint s_lut4[4096];
+shared uvec4 s_xi8_4[144];
+shared uvec2 s_nm16[16];
+shared float s_max[8];
+shared float s_xscale;
+
+float softcap_fn(float v) {
+    return (pc.softcap <= 0.0) ? v : (tanh(v / pc.softcap) * pc.softcap);
+}
+
+u16vec2 h16_p2(u16vec2 s) {
+    s = (s ^ (s >> u16vec2(8))) * u16vec2(0x88B5);
+    s = (s ^ (s >> u16vec2(7))) * u16vec2(0xDB2D);
+    return s ^ (s >> u16vec2(9));
+}
+
+int dp4_t3(uint wa, uint wb, uvec4 x4v) {
+    u16vec2 ha = h16_p2(u16vec2(uint16_t(wa >> 16u), uint16_t(wa >> 8u)));
+    u16vec2 hb = h16_p2(u16vec2(uint16_t(wb >> 16u), uint16_t(wb >> 8u)));
+    uint h0 = uint(ha.x), h1 = uint(ha.y), h2 = uint(hb.x), h3 = uint(hb.y);
+    uint p0 = s_lut4[((h0 & 0x3FFu) << 2u) | (h0 >> 14u)];
+    uint p1 = s_lut4[((h1 & 0x3FFu) << 2u) | (h1 >> 14u)];
+    uint p2 = s_lut4[((h2 & 0x3FFu) << 2u) | (h2 >> 14u)];
+    uint p3 = s_lut4[((h3 & 0x3FFu) << 2u) | (h3 >> 14u)];
+    uvec2 nm0 = s_nm16[(h0 >> 10u) & 0xFu];
+    uvec2 nm1 = s_nm16[(h1 >> 10u) & 0xFu];
+    uvec2 nm2 = s_nm16[(h2 >> 10u) & 0xFu];
+    uvec2 nm3 = s_nm16[(h3 >> 10u) & 0xFu];
+    int a = dotPacked4x8EXT(int(p0), int((x4v.x ^ nm0.x) + nm0.y));
+    a    += dotPacked4x8EXT(int(p1), int((x4v.y ^ nm1.x) + nm1.y));
+    a    += dotPacked4x8EXT(int(p2), int((x4v.z ^ nm2.x) + nm2.y));
+    a    += dotPacked4x8EXT(int(p3), int((x4v.w ^ nm3.x) + nm3.y));
+    return a;
+}
+
+float dot8_q4p(uint pk, uint cb) {
+    vec2 v0 = unpackHalf2x16(s_lut4[ pk         & 0xFFu]);
+    vec2 v1 = unpackHalf2x16(s_lut4[(pk >>  8u) & 0xFFu]);
+    vec2 v2 = unpackHalf2x16(s_lut4[(pk >> 16u) & 0xFFu]);
+    vec2 v3 = unpackHalf2x16(s_lut4[(pk >> 24u) & 0xFFu]);
+    uint xbi = cb >> 2;
+    return dot(vec4(v0, v1), x4[xbi]) + dot(vec4(v2, v3), x4[xbi + 1u]);
+}
+
+float dot16_q3p(uint lo_w, uint hi_w, uint cb) {
+    uint xbi = cb >> 2;
+    vec2 v0 = unpackHalf2x16(s_lut4[( lo_w         & 0xFu) | (( hi_w         & 3u) << 4u)]);
+    vec2 v1 = unpackHalf2x16(s_lut4[((lo_w >>  4u) & 0xFu) | (((hi_w >>  2u) & 3u) << 4u)]);
+    vec2 v2 = unpackHalf2x16(s_lut4[((lo_w >>  8u) & 0xFu) | (((hi_w >>  4u) & 3u) << 4u)]);
+    vec2 v3 = unpackHalf2x16(s_lut4[((lo_w >> 12u) & 0xFu) | (((hi_w >>  6u) & 3u) << 4u)]);
+    vec2 v4 = unpackHalf2x16(s_lut4[((lo_w >> 16u) & 0xFu) | (((hi_w >>  8u) & 3u) << 4u)]);
+    vec2 v5 = unpackHalf2x16(s_lut4[((lo_w >> 20u) & 0xFu) | (((hi_w >> 10u) & 3u) << 4u)]);
+    vec2 v6 = unpackHalf2x16(s_lut4[((lo_w >> 24u) & 0xFu) | (((hi_w >> 12u) & 3u) << 4u)]);
+    vec2 v7 = unpackHalf2x16(s_lut4[((lo_w >> 28u) & 0xFu) | (((hi_w >> 14u) & 3u) << 4u)]);
+    return dot(vec4(v0, v1), x4[xbi + 0u]) + dot(vec4(v2, v3), x4[xbi + 1u])
+         + dot(vec4(v4, v5), x4[xbi + 2u]) + dot(vec4(v6, v7), x4[xbi + 3u]);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint idx = (gl_WorkGroupID.x << 8) + tid;
+    bool valid = (idx < pc.count);
+    uint row = valid ? row_list[idx] : 0u;
+    float acc = 0.0;
+
+    if (pc.tier == 1u) {
+        s_lut4[tid] = packHalf2x16(vec2(LLOYD4[tid & 15u], LLOYD4[tid >> 4u]));
+        barrier();
+        if (valid) {
+            uint rt = row >> 5, rl = row & 31u;
+            uint n_ct = pc.hidden >> 6, n_grp = pc.hidden >> 7;
+            uint rt_base = rt * n_ct * 256u + rl * 4u;
+            uint sc_base = rt * n_grp * 32u + rl;
+            for (uint ct = 0u; ct < n_ct; ++ct) {
+                uint cb = ct << 6, b0 = rt_base + ct * 256u, b1 = b0 + 128u;
+                float sc = float(scales[sc_base + (ct >> 1) * 32u]);
+                float ls = dot8_q4p(pay[b0 + 0u], cb +  0u) + dot8_q4p(pay[b0 + 1u], cb +  8u)
+                         + dot8_q4p(pay[b0 + 2u], cb + 16u) + dot8_q4p(pay[b0 + 3u], cb + 24u)
+                         + dot8_q4p(pay[b1 + 0u], cb + 32u) + dot8_q4p(pay[b1 + 1u], cb + 40u)
+                         + dot8_q4p(pay[b1 + 2u], cb + 48u) + dot8_q4p(pay[b1 + 3u], cb + 56u);
+                acc = fma(ls, sc, acc);
+            }
+        }
+    } else if (pc.tier == 2u) {
+        if (tid < 64u) {
+            uint a = (tid & 3u) | (((tid >> 4u) & 1u) << 2u);
+            uint b = ((tid >> 2u) & 3u) | (((tid >> 5u) & 1u) << 2u);
+            s_lut4[tid] = packHalf2x16(vec2(LLOYD3[a], LLOYD3[b]));
+        }
+        barrier();
+        if (valid) {
+            uint rt = row >> 5, rl = row & 31u;
+            uint n_ct = pc.hidden >> 7;
+            uint rt_base = rt * n_ct * 384u;
+            uint sc_base = rt * n_ct * 32u + rl;
+            for (uint ct = 0u; ct < n_ct; ++ct) {
+                uint sb = rt_base + ct * 384u, cb = ct << 7;
+                uint lo0 = sb + rl * 4u, lo1 = lo0 + 128u, hi = sb + 256u + rl * 4u;
+                uint h0 = pay[hi + 0u], h1 = pay[hi + 1u], h2 = pay[hi + 2u], h3 = pay[hi + 3u];
+                float sc = float(scales[sc_base + ct * 32u]);
+                float ls = dot16_q3p(pay[lo0 + 0u], h0,        cb +   0u)
+                         + dot16_q3p(pay[lo0 + 1u], h0 >> 16u, cb +  16u)
+                         + dot16_q3p(pay[lo0 + 2u], h1,        cb +  32u)
+                         + dot16_q3p(pay[lo0 + 3u], h1 >> 16u, cb +  48u)
+                         + dot16_q3p(pay[lo1 + 0u], h2,        cb +  64u)
+                         + dot16_q3p(pay[lo1 + 1u], h2 >> 16u, cb +  80u)
+                         + dot16_q3p(pay[lo1 + 2u], h3,        cb +  96u)
+                         + dot16_q3p(pay[lo1 + 3u], h3 >> 16u, cb + 112u);
+                acc = fma(ls, sc, acc);
+            }
+        }
+    } else if (pc.tier == 3u) {
+        for (uint i = tid; i < 1024u; i += 256u) {
+            uint v = vocab_lut_i8[i];
+            s_lut4[i * 4u + 0u] = v;
+            s_lut4[i * 4u + 1u] = (v >>  8u) | (v << 24u);
+            s_lut4[i * 4u + 2u] = (v >> 16u) | (v << 16u);
+            s_lut4[i * 4u + 3u] = (v >> 24u) | (v <<  8u);
+        }
+        if (tid < 16u) {
+            uint mm = (tid * 0x00204081u) & 0x01010101u;
+            s_nm16[tid] = uvec2((mm << 8u) - mm, mm);
+        }
+        uint h4 = pc.hidden >> 2;
+        float lm = 0.0;
+        for (uint i = tid; i < h4; i += 256u) {
+            vec4 av = abs(x4[i]);
+            lm = max(lm, max(max(av.x, av.y), max(av.z, av.w)));
+        }
+        float wm = subgroupMax(lm);
+        if ((tid & 31u) == 0u) s_max[tid >> 5] = wm;
+        barrier();
+        if (tid == 0u) {
+            float am = max(max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3])),
+                           max(max(s_max[4], s_max[5]), max(s_max[6], s_max[7])));
+            s_xscale = (am > 1e-12) ? (127.0 / am) : 0.0;
+        }
+        barrier();
+        float xs = s_xscale, x_deq = (xs > 0.0) ? (1.0 / xs) : 0.0;
+        uint n16 = pc.hidden >> 4;
+        for (uint i = tid; i < n16; i += 256u) {
+            uvec4 pk;
+            for (uint g = 0u; g < 4u; ++g) {
+                ivec4 qi = clamp(ivec4(round(x4[(i << 2) + g] * xs)), ivec4(-127), ivec4(127)) & 0xFF;
+                pk[g] = uint(qi.x | (qi.y << 8) | (qi.z << 16) | (qi.w << 24));
+            }
+            s_xi8_4[i] = pk;
+        }
+        barrier();
+        if (valid) {
+            uint rt = row >> 5, rl = row & 31u;
+            uint n_ct = pc.hidden >> 6;
+            uint rt_base = rt * n_ct * 128u + rl * 4u;
+            int iacc = 0;
+            uint prev = 0u;
+            for (uint ct = 0u; ct < n_ct; ++ct) {
+                uint lb = rt_base + ct * 128u;
+                uint w0 = pay[lb + 0u], w1 = pay[lb + 1u], w2 = pay[lb + 2u], w3 = pay[lb + 3u];
+                uint cb = ct << 2;
+                iacc += dp4_t3((prev << 24u) | (w0 >>  8u), (w0 <<  8u) | (w1 >> 24u), s_xi8_4[cb + 0u]);
+                iacc += dp4_t3((w0   << 24u) | (w1 >>  8u), (w1 <<  8u) | (w2 >> 24u), s_xi8_4[cb + 1u]);
+                iacc += dp4_t3((w1   << 24u) | (w2 >>  8u), (w2 <<  8u) | (w3 >> 24u), s_xi8_4[cb + 2u]);
+                iacc += dp4_t3((w2   << 24u) | (w3 >>  8u),  w3 <<  8u,               s_xi8_4[cb + 3u]);
+                prev = w3;
+            }
+            acc = float(iacc) * float(scales[row]) * (1.0 / 32.0) * x_deq;
+        }
+    } else if (valid) {
+        uint words = pc.hidden >> 1;
+        uint base = row * words;
+        for (uint w = 0u; w < words; w += 2u) {
+            vec2 h0 = unpackHalf2x16(pay[base + w]);
+            vec2 h1 = unpackHalf2x16(pay[base + w + 1u]);
+            acc += dot(vec4(h0, h1), x4[w >> 1]);
+        }
+    }
+
+    if (valid) logits[sub_list[idx]] = softcap_fn(acc);
+}

@@ -1,0 +1,114 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Batched MessageGate prep (mode=0: attn_res(2)+concat rmsnorm) and blend+norm (mode=1) across T tokens!
+// Dispatch: (1, T, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer B0 { vec4 b0[]; }; // mode=0: prev_msg_blocks [T,2,H/4] | mode=1: target [T,H/4]
+layout(std430, binding = 1) readonly buffer B1 { vec4 b1[]; }; // mode=0: q [H/4]                   | mode=1: fg [T,H/4]
+layout(std430, binding = 2) readonly buffer B2 { vec4 b2[]; }; // mode=0: target [T,H/4]            | mode=1: mg [T,H/4]
+layout(std430, binding = 3) buffer B3 { vec4 b3[]; };          // mode=0: write msg_cur [T,H/4]     | mode=1: read msg_cur [T,H/4]
+layout(std430, binding = 4) readonly buffer B4 { vec4 b4[]; }; // mode=1: gamma [H/4]
+layout(std430, binding = 5) writeonly buffer B5 { vec4 b5[]; }; // mode=0: out_concat [T,2,H/4]     | mode=1: out_norm [T,H/4]
+
+layout(push_constant) uniform PushConsts {
+    uint hidden; // 2304
+    float eps;
+    uint mode;   // 0 = ar+prep, 1 = blend+norm
+} pc;
+
+shared float s_a[8];
+shared float s_b[8];
+shared float s_c[8];
+shared float s_d[8];
+shared float s_e[8];
+shared float s_sc[5];
+shared vec4 s_buf4[576];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+    uint tok = gl_WorkGroupID.y;
+    uint h4 = pc.hidden >> 2;
+    uint toff = tok * h4;
+    float inv_h = 1.0 / float(pc.hidden);
+    float inv_sqrt_h = inversesqrt(float(pc.hidden));
+
+    if (pc.mode == 0u) {
+        uint mb = tok * 2u * h4;
+        float sq0 = 0.0, dq0 = 0.0, sq1 = 0.0, dq1 = 0.0, sqt = 0.0;
+        for (uint i = tid; i < h4; i += 256u) {
+            vec4 v0 = b0[mb + i], v1 = b0[mb + h4 + i], q = b1[i], t = b2[toff + i];
+            sq0 += dot(v0, v0); dq0 += dot(v0, q);
+            sq1 += dot(v1, v1); dq1 += dot(v1, q);
+            sqt += dot(t, t);
+        }
+        float w_sq0 = subgroupAdd(sq0), w_dq0 = subgroupAdd(dq0);
+        float w_sq1 = subgroupAdd(sq1), w_dq1 = subgroupAdd(dq1);
+        float w_sqt = subgroupAdd(sqt);
+        if (lane == 0u) {
+            s_a[wave] = w_sq0; s_b[wave] = w_dq0;
+            s_c[wave] = w_sq1; s_d[wave] = w_dq1;
+            s_e[wave] = w_sqt;
+        }
+        barrier();
+        if (wave == 0u) {
+            float tsq0 = subgroupAdd((lane < 8u) ? s_a[lane] : 0.0);
+            float tdq0 = subgroupAdd((lane < 8u) ? s_b[lane] : 0.0);
+            float tsq1 = subgroupAdd((lane < 8u) ? s_c[lane] : 0.0);
+            float tdq1 = subgroupAdd((lane < 8u) ? s_d[lane] : 0.0);
+            float tsqt = subgroupAdd((lane < 8u) ? s_e[lane] : 0.0);
+            if (lane == 0u) {
+                float ir0 = inversesqrt(tsq0 * inv_h + pc.eps);
+                float ir1 = inversesqrt(tsq1 * inv_h + pc.eps);
+                float sc0 = tdq0 * ir0 * inv_sqrt_h, sc1 = tdq1 * ir1 * inv_sqrt_h;
+                float mx = max(sc0, sc1), e0 = exp(sc0 - mx), e1 = exp(sc1 - mx);
+                float inv_s = 1.0 / max(e0 + e1, 1e-12);
+                s_sc[0] = e0 * inv_s * ir0;
+                s_sc[1] = e1 * inv_s * ir1;
+                s_sc[2] = inversesqrt(tsqt * inv_h + pc.eps);
+            }
+        }
+        barrier();
+        float c0 = s_sc[0], c1 = s_sc[1], irt = s_sc[2], sqm = 0.0;
+        for (uint i = tid; i < h4; i += 256u) {
+            vec4 mc = b0[mb + i] * c0 + b0[mb + h4 + i] * c1;
+            s_buf4[i] = mc;
+            b3[toff + i] = mc;
+            b5[mb + i] = b2[toff + i] * irt;
+            sqm += dot(mc, mc);
+        }
+        float w_sqm = subgroupAdd(sqm);
+        if (lane == 0u) s_a[wave] = w_sqm;
+        barrier();
+        if (wave == 0u) {
+            float tsqm = subgroupAdd((lane < 8u) ? s_a[lane] : 0.0);
+            if (lane == 0u) s_sc[0] = inversesqrt(tsqm * inv_h + pc.eps);
+        }
+        barrier();
+        float irm = s_sc[0];
+        for (uint i = tid; i < h4; i += 256u) b5[mb + h4 + i] = s_buf4[i] * irm;
+        return;
+    }
+
+    // mode == 1: blended = (1 - fg) * x + mg * msg; out = rmsnorm(blended) * gamma
+    float sq = 0.0;
+    for (uint i = tid; i < h4; i += 256u) {
+        vec4 v = (vec4(1.0) - b1[toff + i]) * b0[toff + i] + b2[toff + i] * b3[toff + i];
+        s_buf4[i] = v;
+        sq += dot(v, v);
+    }
+    float ws = subgroupAdd(sq);
+    if (lane == 0u) s_a[wave] = ws;
+    barrier();
+    if (wave == 0u) {
+        float tot = subgroupAdd((lane < 8u) ? s_a[lane] : 0.0);
+        if (lane == 0u) s_sc[0] = inversesqrt(tot * inv_h + pc.eps);
+    }
+    barrier();
+    float ir = s_sc[0];
+    for (uint i = tid; i < h4; i += 256u) b5[toff + i] = (s_buf4[i] * ir) * b4[i];
+}

@@ -1,0 +1,25 @@
+#version 460
+
+// Weighted reduction of top-8 MoE expert down outputs:
+//   y[i] = sum_{s=0}^{top_k-1} top_wt[s] * dn[s * hidden + i]
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer DnBuf { float dn[]; };
+layout(std430, binding = 1) readonly buffer TopWtBuf { float top_wt[]; };
+layout(std430, binding = 2) writeonly buffer OutBuf { float y[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint hidden; // 2304
+    uint top_k;  // 8
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.hidden) return;
+    float acc = 0.0;
+    for (uint s = 0u; s < pc.top_k; ++s) {
+        acc += top_wt[s] * dn[s * pc.hidden + i];
+    }
+    y[i] = acc;
+}

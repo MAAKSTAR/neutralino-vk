@@ -1,0 +1,146 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Tiered zero-dequantization embedding lookup for Neutrino-2 FV51MAC1.
+// Verified tiers:
+//   0 = 4-bit g128 Lloyd-Max N(0,1) (embed.q4_q / embed.q4_sc)
+//   1 = 3-bit g128 Lloyd-Max N(0,1) flat LSB (embed.q3_q / embed.q3_sc)
+//   2 = tail_r=7 VQ (embed.tail_p [150848, 4, 126] + vocab_lut_i8 + embed.tail_al)
+//   3 = fp32 (embed.t0_w)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer TierBuf { uint tier_of_tok_packed[]; }; // [200058] u8
+layout(std430, binding = 1) readonly buffer RowBuf { uint row_of_tok[]; };          // [200058] u32
+layout(std430, binding = 2) readonly buffer T0Buf { float t0_w[]; };                // [58, 2304]
+layout(std430, binding = 3) readonly buffer Q4Buf { uint q4_q[]; };                 // [16384, 1152B]
+layout(std430, binding = 4) readonly buffer Q4ScBuf { float16_t q4_sc[]; };         // [16384, 18]
+layout(std430, binding = 5) readonly buffer Q3Buf { uint q3_q[]; };                 // [32768, 864B]
+layout(std430, binding = 6) readonly buffer Q3ScBuf { float16_t q3_sc[]; };         // [32768, 18]
+layout(std430, binding = 7) readonly buffer TailBuf { uint tail_p[]; };             // [150848, 4, 126B]
+layout(std430, binding = 8) readonly buffer TailAlBuf { float16_t tail_al[]; };     // [150848]
+layout(std430, binding = 9) readonly buffer VLutBuf { uint vocab_lut_i8[]; };       // [1024] packed 4xi8
+layout(std430, binding = 10) writeonly buffer OutBuf { float y[]; };                // [2304]
+
+layout(push_constant) uniform PushConsts {
+    uint token_id;
+    uint hidden; // 2304
+} pc;
+
+const float LLOYD4[16] = float[16](
+    -2.732758, -2.069208, -1.618241, -1.256414,
+    -0.942499, -0.656881, -0.388125, -0.128421,
+     0.128421,  0.388125,  0.656881,  0.942499,
+     1.256414,  1.618241,  2.069208,  2.732758
+);
+
+const float LLOYD3[8] = float[8](
+    -2.151946, -1.343909, -0.756005, -0.245094,
+     0.245094,  0.756005,  1.343909,  2.151946
+);
+
+uint get_u8(uint idx) {
+    uint w = tier_of_tok_packed[idx >> 2];
+    return (w >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+// Tier 2: cyclic 126-byte (1008-bit) MSB-first ring per slice (4 slices x 144 steps x 7 bits).
+uint hash16_wellons(uint x) {
+    x &= 0xFFFFu;
+    x ^= (x >> 8);
+    x = (x * 0x88B5u) & 0xFFFFu;
+    x ^= (x >> 7);
+    x = (x * 0xDB2Du) & 0xFFFFu;
+    x ^= (x >> 9);
+    return x;
+}
+
+uint read_tail_u8(uint byte_off) {
+    uint w = tail_p[byte_off >> 2];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_tail_state(uint slice_byte_base, uint t) {
+    uint sh = (999u + 7u * t) % 1008u; // (t + 1) * 7 - 16 mod 1008 (shift register)
+    uint by = sh >> 3;
+    uint bi = sh & 7u;
+    uint b0 = read_tail_u8(slice_byte_base + by);
+    uint b1 = read_tail_u8(slice_byte_base + ((by + 1u) % 126u));
+    uint b2 = read_tail_u8(slice_byte_base + ((by + 2u) % 126u));
+    return (((b0 << 16) | (b1 << 8) | b2) >> (8u - bi)) & 0xFFFFu;
+}
+
+vec4 decode_trellis4(uint s_be16) {
+    uint h = hash16_wellons(s_be16);
+    uint packed4 = vocab_lut_i8[h & 0x3FFu];
+    uint roll = (h >> 14) & 3u;
+    uint sgn = (h >> 10) & 0xFu;
+    vec4 v = vec4(
+        float(bitfieldExtract(int(packed4), 0, 8)),
+        float(bitfieldExtract(int(packed4), 8, 8)),
+        float(bitfieldExtract(int(packed4), 16, 8)),
+        float(bitfieldExtract(int(packed4), 24, 8))
+    );
+    if (roll == 1u) v = v.yzwx;
+    else if (roll == 2u) v = v.zwxy;
+    else if (roll == 3u) v = v.wxyz;
+    v.x = ((sgn & 1u) != 0u) ? -v.x : v.x;
+    v.y = ((sgn & 2u) != 0u) ? -v.y : v.y;
+    v.z = ((sgn & 4u) != 0u) ? -v.z : v.z;
+    v.w = ((sgn & 8u) != 0u) ? -v.w : v.w;
+    return v;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tier = get_u8(pc.token_id);
+    uint row = row_of_tok[pc.token_id];
+
+    if (tier == 3u) {
+        // Tier 3: exact fp32 (58 top tokens)
+        uint base = row * pc.hidden;
+        for (uint i = tid; i < pc.hidden; i += 256u) {
+            y[i] = t0_w[base + i];
+        }
+    } else if (tier == 0u) {
+        // Tier 0: 4-bit group-128 Lloyd-Max N(0,1) (288 uint32 words/row)
+        uint wbase = row * 288u;
+        uint sbase = row * 18u;
+        for (uint i = tid; i < pc.hidden; i += 256u) {
+            uint word = q4_q[wbase + (i >> 3)];
+            uint q = (word >> ((i & 7u) * 4u)) & 0xFu;
+            float sc = float(q4_sc[sbase + (i >> 7)]);
+            y[i] = LLOYD4[q] * sc;
+        }
+    } else if (tier == 1u) {
+        // Tier 1: 3-bit group-128 Lloyd-Max N(0,1), flat LSB (864 bytes/row)
+        uint row_bit_base = row * pc.hidden * 3u;
+        uint sbase = row * 18u;
+        for (uint i = tid; i < pc.hidden; i += 256u) {
+            uint bp = row_bit_base + i * 3u;
+            uint wi = bp >> 5;
+            uint bi = bp & 31u;
+            uint lo = q3_q[wi] >> bi;
+            uint qv = (bi + 3u <= 32u) ? (lo & 7u) : ((lo | (q3_q[wi + 1u] << (32u - bi))) & 7u);
+            float sc = float(q3_sc[sbase + (i >> 7)]);
+            y[i] = LLOYD3[qv] * sc;
+        }
+    } else {
+        // Tier 2: 4 cyclic 126-byte slices x 144 7-bit steps x 4D vectors = 2304 elems
+        float al = float(tail_al[row]) * (1.0 / 32.0);
+        uint row_byte_base = row * 504u; // 4 * 126 bytes
+        for (uint v = tid; v < 576u; v += 256u) {
+            uint slice_id = v / 144u;
+            uint t = v - slice_id * 144u;
+            uint s_be16 = read_tail_state(row_byte_base + slice_id * 126u, t);
+            vec4 d = decode_trellis4(s_be16) * al;
+            uint out_base = v << 2;
+            y[out_base + 0u] = d.x;
+            y[out_base + 1u] = d.y;
+            y[out_base + 2u] = d.z;
+            y[out_base + 3u] = d.w;
+        }
+    }
+}

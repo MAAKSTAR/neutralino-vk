@@ -1,0 +1,110 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Batched AttnRes (+ optional copy cur_h into block slot + optional RMSNorm) across T tokens!
+// Each token t has its own blocks at ar_blocks[t * max_blk * hidden + k * hidden].
+// Dispatch: (1, T, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer BlocksBuf { vec4 blocks4[]; };     // [T, max_blk, H/4]
+layout(std430, binding = 1) readonly buffer QueryBuf { vec4 query4[]; }; // [H/4]
+layout(std430, binding = 2) readonly buffer CurHBuf { vec4 cur_h4[]; };  // [T, H/4]
+layout(std430, binding = 3) readonly buffer GammaBuf { vec4 gamma4[]; }; // [H/4]
+layout(std430, binding = 4) writeonly buffer OutBuf { vec4 out4[]; };    // [T, H/4]
+
+layout(push_constant) uniform PushConsts {
+    uint num_blocks; // completed_blocks + 1 (last slot is cur_h if use_cur_h != 0)
+    uint hidden;     // 2304
+    float eps;
+    uint max_blk;    // 16
+    uint use_cur_h;  // 1 = store cur_h into slot (num_blocks - 1)
+    uint use_ln;     // 1 = apply RMSNorm * gamma after mixing
+} pc;
+
+shared float s_sq[8];
+shared float s_dq[8];
+shared float s_score[16];
+shared float s_inv_rms[16];
+shared vec4 s_mix4[576];
+shared float s_ir_out;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+    uint tok = gl_WorkGroupID.y;
+    uint h4 = pc.hidden >> 2;
+    uint blk_base = tok * pc.max_blk * h4;
+    uint t_off = tok * h4;
+    float inv_sqrt_h = inversesqrt(float(pc.hidden));
+    float inv_h = 1.0 / float(pc.hidden);
+
+    if (pc.use_cur_h != 0u) {
+        uint slot_off = blk_base + (pc.num_blocks - 1u) * h4;
+        for (uint i = tid; i < h4; i += 256u) blocks4[slot_off + i] = cur_h4[t_off + i];
+        barrier();
+    }
+
+    for (uint k = 0u; k < pc.num_blocks; ++k) {
+        uint base = blk_base + k * h4;
+        float sum_sq = 0.0, dot_q = 0.0;
+        for (uint i = tid; i < h4; i += 256u) {
+            vec4 v = blocks4[base + i];
+            sum_sq += dot(v, v);
+            dot_q += dot(v, query4[i]);
+        }
+        float w_sq = subgroupAdd(sum_sq);
+        float w_dq = subgroupAdd(dot_q);
+        if (lane == 0u) { s_sq[wave] = w_sq; s_dq[wave] = w_dq; }
+        barrier();
+        if (wave == 0u) {
+            float tsq = subgroupAdd((lane < 8u) ? s_sq[lane] : 0.0);
+            float tdq = subgroupAdd((lane < 8u) ? s_dq[lane] : 0.0);
+            if (lane == 0u) {
+                float ir = inversesqrt(tsq * inv_h + pc.eps);
+                s_inv_rms[k] = ir;
+                s_score[k] = tdq * ir * inv_sqrt_h;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float m = -1e30;
+        for (uint k = 0u; k < pc.num_blocks; ++k) m = max(m, s_score[k]);
+        float s = 0.0;
+        for (uint k = 0u; k < pc.num_blocks; ++k) { s_score[k] = exp(s_score[k] - m); s += s_score[k]; }
+        float inv_s = 1.0 / max(s, 1e-12);
+        for (uint k = 0u; k < pc.num_blocks; ++k) s_score[k] *= inv_s;
+    }
+    barrier();
+
+    float sq_out = 0.0;
+    for (uint i = tid; i < h4; i += 256u) {
+        vec4 acc = vec4(0.0);
+        for (uint k = 0u; k < pc.num_blocks; ++k) {
+            acc = fma(vec4(s_score[k] * s_inv_rms[k]), blocks4[blk_base + k * h4 + i], acc);
+        }
+        if (pc.use_ln != 0u) {
+            s_mix4[i] = acc;
+            sq_out += dot(acc, acc);
+        } else {
+            out4[t_off + i] = acc;
+        }
+    }
+    if (pc.use_ln == 0u) return;
+
+    float wsq = subgroupAdd(sq_out);
+    if (lane == 0u) s_sq[wave] = wsq;
+    barrier();
+    if (wave == 0u) {
+        float tot = subgroupAdd((lane < 8u) ? s_sq[lane] : 0.0);
+        if (lane == 0u) s_ir_out = inversesqrt(tot * inv_h + pc.eps);
+    }
+    barrier();
+    float ir = s_ir_out;
+    for (uint i = tid; i < h4; i += 256u) {
+        out4[t_off + i] = (s_mix4[i] * ir) * gamma4[i];
+    }
+}

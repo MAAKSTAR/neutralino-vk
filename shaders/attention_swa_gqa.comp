@@ -1,0 +1,94 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Zero-barrier wave32 vec4 Sliding-Window GQA attention decode shader (4-way unrolled + exp2!).
+// Dispatch: (num_q_heads, 1, 1).
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer KCacheBuf { vec4 k_c4[]; };
+layout(std430, binding = 2) readonly buffer VCacheBuf { vec4 v_c4[]; };
+layout(std430, binding = 3) readonly buffer SinkBuf { float sink[]; };
+layout(std430, binding = 4) readonly buffer RelBiasBuf { float r_b[]; };
+layout(std430, binding = 5) writeonly buffer OutBuf { vec4 out4[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint seq_len;
+    uint window_size;
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;    // 128
+    uint rel_extent;  // 1024
+    float attn_scale;
+} pc;
+
+const float LOG2E = 1.4426950408889634;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (h >= pc.num_q_heads) return;
+
+    uint hd4 = pc.head_dim >> 2;
+    uint gqa_ratio = pc.num_q_heads / pc.num_kv_heads;
+    uint kv_h = h / gqa_ratio;
+    float sc2 = pc.attn_scale * LOG2E;
+    vec4 qv = q4[h * hd4 + lane] * sc2;
+
+    uint cur_pos = pc.seq_len - 1u;
+    uint start_t = (pc.seq_len > pc.window_size) ? (pc.seq_len - pc.window_size) : 0u;
+    uint rb_base = h * pc.rel_extent;
+    uint kv_stride = pc.num_kv_heads * hd4;
+    uint kv_off = kv_h * hd4 + lane;
+
+    float m = sink[h] * LOG2E;
+    float l = 1.0;
+    vec4 acc = vec4(0.0);
+
+    // Fast path: 4 tokens/iter with single exp2 rescaling per group of 4!
+    uint t = start_t;
+    for (; t + 3u < pc.seq_len; t += 4u) {
+        uint i0 = t * kv_stride + kv_off;
+        uint i1 = i0 + kv_stride;
+        uint i2 = i1 + kv_stride;
+        uint i3 = i2 + kv_stride;
+        float s0 = subgroupAdd(dot(qv, k_c4[i0]));
+        float s1 = subgroupAdd(dot(qv, k_c4[i1]));
+        float s2 = subgroupAdd(dot(qv, k_c4[i2]));
+        float s3 = subgroupAdd(dot(qv, k_c4[i3]));
+        if (pc.rel_extent > 0u) {
+            uint d0 = cur_pos - t;
+            if (d0 < pc.rel_extent) s0 += r_b[rb_base + d0] * LOG2E;
+            if (d0 - 1u < pc.rel_extent) s1 += r_b[rb_base + d0 - 1u] * LOG2E;
+            if (d0 - 2u < pc.rel_extent) s2 += r_b[rb_base + d0 - 2u] * LOG2E;
+            if (d0 - 3u < pc.rel_extent) s3 += r_b[rb_base + d0 - 3u] * LOG2E;
+        }
+        float m_blk = max(max(s0, s1), max(s2, s3));
+        float m_new = max(m, m_blk);
+        float alpha = exp2(m - m_new);
+        float p0 = exp2(s0 - m_new);
+        float p1 = exp2(s1 - m_new);
+        float p2 = exp2(s2 - m_new);
+        float p3 = exp2(s3 - m_new);
+        l = fma(l, alpha, (p0 + p1) + (p2 + p3));
+        acc = acc * alpha + p0 * v_c4[i0] + p1 * v_c4[i1] + p2 * v_c4[i2] + p3 * v_c4[i3];
+        m = m_new;
+    }
+    for (; t < pc.seq_len; ++t) {
+        uint idx = t * kv_stride + kv_off;
+        float score = subgroupAdd(dot(qv, k_c4[idx]));
+        if (pc.rel_extent > 0u) {
+            uint dist = cur_pos - t;
+            if (dist < pc.rel_extent) score += r_b[rb_base + dist] * LOG2E;
+        }
+        float m_new = max(m, score);
+        float alpha = exp2(m - m_new);
+        float p = exp2(score - m_new);
+        l = fma(l, alpha, p);
+        acc = acc * alpha + p * v_c4[idx];
+        m = m_new;
+    }
+
+    out4[h * hd4 + lane] = acc * (1.0 / max(l, 1e-12));
+}

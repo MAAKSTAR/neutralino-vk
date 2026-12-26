@@ -1,0 +1,56 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Pre-quantize activation vectors x[slot, cols] once per layer into symmetric int8 uvec4 packs
+// (slot stride = 145 uvec4: [0..143] packed 4xi8 data, [144].x = floatBitsToUint(x_deq)).
+// Eliminates redundant absmax+round+clamp across 144 MoE workgroups per layer!
+// Dispatch: (1, num_slots, 1).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf { float x[]; };
+layout(std430, binding = 1) writeonly buffer OutBuf { uvec4 out_i8[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint cols; // 2304 or 1152 (multiple of 16, <= 2304)
+} pc;
+
+shared float s_max[4];
+shared float s_xs;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint slot = gl_WorkGroupID.y;
+    uint xb0 = slot * pc.cols;
+    uint ob0 = slot * 145u;
+
+    float lm = 0.0;
+    for (uint i = tid; i < pc.cols; i += 128u) lm = max(lm, abs(x[xb0 + i]));
+    float wm = subgroupMax(lm);
+    if ((tid & 31u) == 0u) s_max[tid >> 5] = wm;
+    barrier();
+
+    if (tid == 0u) {
+        float am = max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3]));
+        float xs = (am > 1e-12) ? (127.0 / am) : 0.0;
+        s_xs = xs;
+        float xd = (xs > 0.0) ? (1.0 / xs) : 0.0;
+        out_i8[ob0 + 144u] = uvec4(floatBitsToUint(xd), 0u, 0u, 0u);
+    }
+    barrier();
+
+    float xs = s_xs;
+    uint n16 = pc.cols >> 4;
+    for (uint i = tid; i < n16; i += 128u) {
+        uvec4 pk;
+        for (uint g = 0u; g < 4u; ++g) {
+            uint cb = xb0 + (i << 4) + (g << 2);
+            int a = clamp(int(round(x[cb + 0u] * xs)), -127, 127) & 0xFF;
+            int b = clamp(int(round(x[cb + 1u] * xs)), -127, 127) & 0xFF;
+            int c = clamp(int(round(x[cb + 2u] * xs)), -127, 127) & 0xFF;
+            int d = clamp(int(round(x[cb + 3u] * xs)), -127, 127) & 0xFF;
+            pk[g] = uint(a | (b << 8) | (c << 16) | (d << 24));
+        }
+        out_i8[ob0 + i] = pk;
+    }
+}

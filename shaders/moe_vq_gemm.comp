@@ -1,0 +1,223 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+
+// Hardware RDNA3 INT8 WMMA (16x16x16 int8 -> int32) grouped-expert MoE VQ GEMM!
+// ZERO dequantization, BIT-EXACT (exp_lut_i8 has min=-127, max=125 -> sign flips apply to p!).
+// BM=128 rows (4 trellis row-tiles of 32), BN=32 tokens/loop, 4 wave32s (128 threads):
+//   - Total LDS: 29.7 KB (<32 KB occupancy sweet spot on RDNA3!)
+//   - ALL 128 threads decode 128 rows in parallel (0 idle threads during trellis decode).
+//   - Each wave computes 32 rows x 32 tokens = 4x (16x16) INT8 WMMA tiles (C00..C11).
+// Dispatch indirect: (div_ceil(rows, 128), n_groups[SPEC_RATE-4], 1).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PayBuf { uint pay[]; };
+layout(std430, binding = 1) readonly buffer ScaleBuf { float16_t scales[]; };
+layout(std430, binding = 2) readonly buffer MetaBuf { uvec4 meta[]; };
+layout(std430, binding = 3) readonly buffer GrpHdrBuf { uvec4 grp_hdr[]; };
+layout(std430, binding = 4) readonly buffer LutBuf { uint lut_i8_packed[]; };
+layout(std430, binding = 5) readonly buffer InBuf { uvec4 x_i8_4[]; };
+layout(std430, binding = 6) writeonly buffer OutBuf { float y[]; };
+layout(std430, binding = 7) readonly buffer PairBuf { uint pairs[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint rows;
+    uint cols;
+    uint is_down;
+    uint x_per_slot; // 0 = x[tok * 145], 1 = x[(tok * 8 + slot) * 145]
+    uint scale_stride;
+} pc;
+
+const uint BM = 128u;
+const uint BN = 32u;
+const uint WS4 = 18u; // 72 bytes/row (64 + 8 pad for bank-conflict-free coopMatLoad)
+
+shared uint s_lut_r[4096];  // 16 KB LDS: 4 byte-rotations interleaved
+shared uvec2 s_nm16[16];    // 128 B LDS
+shared uint s_W[BM * WS4];  // 9,216 B LDS: [128 rows, 64 int8 cols]
+shared uint s_X[BN * WS4];  // 2,304 B LDS: [32 toks, 64 int8 cols]
+shared int  s_C[256];       // 1,024 B LDS: wave epilogue (keeps total LDS 29.7 KB < 32 KB!)
+
+u16vec2 h16_p2(u16vec2 s) {
+    s = (s ^ (s >> u16vec2(8))) * u16vec2(0x88B5);
+    s = (s ^ (s >> u16vec2(7))) * u16vec2(0xDB2D);
+    return s ^ (s >> u16vec2(9));
+}
+
+uint dec_signed(uint h) {
+    uint p = s_lut_r[((h & 0x3FFu) << 2u) | (h >> 14u)];
+    uvec2 nm = s_nm16[(h >> 10u) & 0xFu];
+    return (p ^ nm.x) + nm.y;
+}
+
+void dec4_to_sw(uint wa, uint wb, uint sh, uint dst4) {
+    u16vec2 ha = h16_p2(u16vec2(uint16_t(wa >> 16u), uint16_t(wa >> sh)));
+    u16vec2 hb = h16_p2(u16vec2(uint16_t(wb >> 16u), uint16_t(wb >> sh)));
+    s_W[dst4 + 0u] = dec_signed(uint(ha.x));
+    s_W[dst4 + 1u] = dec_signed(uint(ha.y));
+    s_W[dst4 + 2u] = dec_signed(uint(hb.x));
+    s_W[dst4 + 3u] = dec_signed(uint(hb.y));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint r0 = gl_WorkGroupID.x * BM;
+    uint gr = r0 + tid;
+    uint grp = gl_WorkGroupID.y;
+    uvec4 gh = grp_hdr[(uint(SPEC_RATE) - 4u) * 128u + grp];
+    uint exp_id = gh.x;
+    uint pair_off = gh.y;
+    uint cnt = gh.z;
+
+    for (uint i = tid; i < 1024u; i += 128u) {
+        uint v = lut_i8_packed[i];
+        s_lut_r[i * 4u + 0u] = v;
+        s_lut_r[i * 4u + 1u] = (v >>  8u) | (v << 24u);
+        s_lut_r[i * 4u + 2u] = (v >> 16u) | (v << 16u);
+        s_lut_r[i * 4u + 3u] = (v >> 24u) | (v <<  8u);
+    }
+    if (tid < 16u) {
+        uint mm = (tid * 0x00204081u) & 0x01010101u;
+        s_nm16[tid] = uvec2((mm << 8u) - mm, mm);
+    }
+    barrier();
+
+    uvec4 m = meta[exp_id];
+    uint word_base = ((pc.is_down == 0u) ? m.z : m.w) >> 2u;
+    uint rt = gr >> 5u;
+    uint rl = gr & 31u;
+    uint n_ct = pc.cols >> 6u;
+    uint rt_word_base = word_base + rt * n_ct * (16u * uint(SPEC_RATE));
+    bool row_valid = (gr < pc.rows);
+    uint wr0 = wave * 32u;
+
+    for (uint p0 = 0u; p0 < cnt; p0 += BN) {
+        uint tm = min(BN, cnt - p0);
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C00, C01, C10, C11;
+        C00 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        C01 = C00; C10 = C00; C11 = C00;
+
+        uint prev = 0u;
+#if SPEC_RATE == 4
+        uint lb = rt_word_base + rl * 2u;
+#elif SPEC_RATE == 8
+        uint lb = rt_word_base + rl * 4u;
+#else
+        uint sb = rt_word_base;
+        uint ps = (rl & 1u) * 16u, pi = rl >> 1u;
+#endif
+        for (uint ct = 0u; ct < n_ct; ++ct) {
+            uint wdst = tid * WS4;
+            if (row_valid) {
+#if SPEC_RATE == 4
+                uint w0 = pay[lb], w1 = pay[lb + 1u]; lb += 64u;
+                dec4_to_sw((prev << 20u) | (w0 >> 12u), (prev << 28u) | (w0 >>  4u), 12u, wdst +  0u);
+                dec4_to_sw((w0   <<  4u) | (w1 >> 28u), (w0   << 12u) | (w1 >> 20u), 12u, wdst +  4u);
+                dec4_to_sw((w0   << 20u) | (w1 >> 12u), (w0   << 28u) | (w1 >>  4u), 12u, wdst +  8u);
+                dec4_to_sw( w1   <<  4u,                 w1   << 12u,                12u, wdst + 12u);
+                prev = w1;
+#elif SPEC_RATE == 8
+                uint w0 = pay[lb], w1 = pay[lb + 1u], w2 = pay[lb + 2u], w3 = pay[lb + 3u]; lb += 128u;
+                dec4_to_sw((prev << 24u) | (w0 >>  8u), (w0 <<  8u) | (w1 >> 24u), 8u, wdst +  0u);
+                dec4_to_sw((w0   << 24u) | (w1 >>  8u), (w1 <<  8u) | (w2 >> 24u), 8u, wdst +  4u);
+                dec4_to_sw((w1   << 24u) | (w2 >>  8u), (w2 <<  8u) | (w3 >> 24u), 8u, wdst +  8u);
+                dec4_to_sw((w2   << 24u) | (w3 >>  8u),  w3 <<  8u,                8u, wdst + 12u);
+                prev = w3;
+#elif SPEC_RATE == 6
+                uint w0 = pay[sb + rl * 2u], w1 = pay[sb + rl * 2u + 1u], w2 = pay[sb + 64u + rl]; sb += 96u;
+                dec4_to_sw((prev << 22u) | (w0 >> 10u), (w0 <<  2u) | (w1 >> 30u), 10u, wdst +  0u);
+                dec4_to_sw((w0   << 14u) | (w1 >> 18u), (w0 << 26u) | (w1 >>  6u), 10u, wdst +  4u);
+                dec4_to_sw((w1   <<  6u) | (w2 >> 26u), (w1 << 18u) | (w2 >> 14u), 10u, wdst +  8u);
+                dec4_to_sw((w1   << 30u) | (w2 >>  2u),  w2 << 10u,                10u, wdst + 12u);
+                prev = w2;
+#elif SPEC_RATE == 5
+                uint w0 = pay[sb + rl * 2u], w1 = pay[sb + rl * 2u + 1u];
+                uint p16 = (pay[sb + 64u + pi] >> ps) & 0xFFFFu, w2 = p16 << 16u; sb += 80u;
+                dec4_to_sw((prev << 21u) | (w0 >> 11u), (prev << 31u) | (w0 >>  1u), 11u, wdst +  0u);
+                dec4_to_sw((w0   <<  9u) | (w1 >> 23u), (w0   << 19u) | (w1 >> 13u), 11u, wdst +  4u);
+                dec4_to_sw((w0   << 29u) | (w1 >>  3u), (w1   <<  7u) | (w2 >> 25u), 11u, wdst +  8u);
+                dec4_to_sw((w1   << 17u) | (w2 >> 15u), (w1   << 27u) | (w2 >>  5u), 11u, wdst + 12u);
+                prev = (w1 << 16u) | p16;
+#elif SPEC_RATE == 7
+                uint w0 = pay[sb + rl * 2u], w1 = pay[sb + rl * 2u + 1u];
+                uint w2 = pay[sb + 64u + rl], p16 = (pay[sb + 96u + pi] >> ps) & 0xFFFFu, w3 = p16 << 16u; sb += 112u;
+                dec4_to_sw((prev << 23u) | (w0 >>  9u), (w0 <<  5u) | (w1 >> 27u), 9u, wdst +  0u);
+                dec4_to_sw((w0   << 19u) | (w1 >> 13u), (w1 <<  1u) | (w2 >> 31u), 9u, wdst +  4u);
+                dec4_to_sw((w1   << 15u) | (w2 >> 17u), (w1 << 29u) | (w2 >>  3u), 9u, wdst +  8u);
+                dec4_to_sw((w2   << 11u) | (w3 >> 21u), (w2 << 25u) | (w3 >>  7u), 9u, wdst + 12u);
+                prev = (w2 << 16u) | p16;
+#endif
+            } else {
+                for (uint j = 0u; j < 16u; ++j) s_W[wdst + j] = 0u;
+            }
+
+            uint tt = tid >> 2u;
+            uint ch = tid & 3u;
+            uint xdst = tt * WS4 + ch * 4u;
+            if (tt < tm) {
+                uint pk = pairs[pair_off + p0 + tt];
+                uint tok = pk >> 8u;
+                uint slot = pk & 0xFFu;
+                uint xb = (pc.x_per_slot != 0u) ? ((tok * 8u + slot) * 145u) : (tok * 145u);
+                uvec4 xv = x_i8_4[xb + (ct << 2u) + ch];
+                s_X[xdst + 0u] = xv.x; s_X[xdst + 1u] = xv.y;
+                s_X[xdst + 2u] = xv.z; s_X[xdst + 3u] = xv.w;
+            } else {
+                s_X[xdst + 0u] = 0u; s_X[xdst + 1u] = 0u;
+                s_X[xdst + 2u] = 0u; s_X[xdst + 3u] = 0u;
+            }
+            barrier();
+
+            for (uint kk4 = 0u; kk4 < 16u; kk4 += 4u) {
+                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A0, A1;
+                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B0, B1;
+                coopMatLoad(A0, s_W, (wr0 +  0u) * WS4 + kk4, WS4, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(A1, s_W, (wr0 + 16u) * WS4 + kk4, WS4, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B0, s_X,  0u * WS4 + kk4,         WS4, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(B1, s_X, 16u * WS4 + kk4,         WS4, gl_CooperativeMatrixLayoutColumnMajor);
+                C00 = coopMatMulAdd(A0, B0, C00);
+                C01 = coopMatMulAdd(A0, B1, C01);
+                C10 = coopMatMulAdd(A1, B0, C10);
+                C11 = coopMatMulAdd(A1, B1, C11);
+            }
+            barrier();
+        }
+
+        for (uint tr = 0u; tr < 2u; ++tr) {
+            for (uint tn = 0u; tn < 2u; ++tn) {
+                for (uint w = 0u; w < 4u; ++w) {
+                    if (wave == w) {
+                        if (tr == 0u && tn == 0u) coopMatStore(C00, s_C, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                        else if (tr == 0u)        coopMatStore(C01, s_C, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                        else if (tn == 0u)        coopMatStore(C10, s_C, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                        else                      coopMatStore(C11, s_C, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                    }
+                    barrier();
+                    if (wave == w) {
+                        for (uint i = lane; i < 256u; i += 32u) {
+                            uint t_loc = tn * 16u + (i >> 4u);
+                            uint r_loc = wr0 + tr * 16u + (i & 15u);
+                            if (t_loc < tm && r0 + r_loc < pc.rows) {
+                                uint pk = pairs[pair_off + p0 + t_loc];
+                                uint tok = pk >> 8u;
+                                uint slot = pk & 0xFFu;
+                                uint xb = (pc.x_per_slot != 0u) ? ((tok * 8u + slot) * 145u) : (tok * 145u);
+                                float x_dq = uintBitsToFloat(x_i8_4[xb + 144u].x);
+                                float rsc = float(scales[exp_id * pc.scale_stride + r0 + r_loc]) * (1.0 / 32.0);
+                                y[(tok * 8u + slot) * pc.rows + r0 + r_loc] = float(s_C[i]) * (rsc * x_dq);
+                            }
+                        }
+                    }
+                    barrier();
+                }
+            }
+        }
+    }
+}

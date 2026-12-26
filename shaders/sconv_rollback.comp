@@ -1,0 +1,77 @@
+#version 460
+
+// Ultra-fast GPU partial sconv rollback (~0.05 ms vs ~50 ms CPU WC-read loop!).
+// Shifts sconv_snap_ forward by `n_keep` tokens (1..3) using per-pass K/V/O/MoE histories
+// and writes directly into sconv_buf_ — keeps Radeon 760M locked at 2800 MHz!
+// Dispatch: (div_ceil(hidden, 256), eff_layers, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SnapBuf { float snap[]; };
+layout(std430, binding = 1) readonly buffer KHist { float kh[]; };
+layout(std430, binding = 2) readonly buffer VHist { float vh[]; };
+layout(std430, binding = 3) readonly buffer OHist { float oh[]; };
+layout(std430, binding = 4) readonly buffer DnHist { float dh[]; };
+layout(std430, binding = 5) readonly buffer WtHist { float wh[]; };
+layout(std430, binding = 6) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden;       // 2304
+    uint kv_dim;       // 1024
+    uint top_k;        // 8
+    uint max_t;        // 4
+    uint n_keep;       // 1..3
+    uint stride_f32;   // sconv_stride in float32 elements
+} pc;
+
+void shift3(uint snap_off, uint hist_base, uint dim, uint i, uint which) {
+    uint sb = snap_off + i * 3u;
+    float a = snap[sb + 0u];
+    float b = snap[sb + 1u];
+    float c = snap[sb + 2u];
+    for (uint t = 0u; t < pc.n_keep; ++t) {
+        float nv = (which == 0u) ? kh[hist_base + t * dim + i]
+                 : ((which == 1u) ? vh[hist_base + t * dim + i]
+                                  : oh[hist_base + t * dim + i]);
+        a = b; b = c; c = nv;
+    }
+    dst[sb + 0u] = a;
+    dst[sb + 1u] = b;
+    dst[sb + 2u] = c;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint e = gl_WorkGroupID.y;
+    uint H = pc.hidden;
+    uint KV = pc.kv_dim;
+    uint K = pc.top_k;
+    uint sk_f = KV * 3u;
+    uint sh_f = H * 3u;
+    uint base = e * pc.stride_f32;
+
+    if (i < KV) {
+        shift3(base, e * pc.max_t * KV, KV, i, 0u);
+        shift3(base + sk_f, e * pc.max_t * KV, KV, i, 1u);
+    }
+    if (i < H) {
+        shift3(base + sk_f * 2u, e * pc.max_t * H, H, i, 2u);
+        uint mb = base + sk_f * 2u + sh_f;
+        uint sb = mb + i * 3u;
+        float a = snap[sb + 0u], b = snap[sb + 1u], c = snap[sb + 2u];
+        uint db0 = e * pc.max_t * K * H;
+        uint wb0 = e * pc.max_t * K;
+        for (uint t = 0u; t < pc.n_keep; ++t) {
+            float acc = 0.0;
+            uint dt = db0 + t * K * H + i;
+            uint wt = wb0 + t * K;
+            for (uint s = 0u; s < K; ++s) {
+                acc = fma(wh[wt + s], dh[dt + s * H], acc);
+            }
+            a = b; b = c; c = acc;
+        }
+        dst[sb + 0u] = a;
+        dst[sb + 1u] = b;
+        dst[sb + 2u] = c;
+    }
+}

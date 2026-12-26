@@ -1,0 +1,127 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Lightweight RDNA3 wave32 LM head for tiers 0 (fp16), 1 (q4), and 2 (q3).
+// Only 1 KB LDS (vs 18.4 KB in lm_head_tiered.comp t3) for full 16 waves/SIMD occupancy!
+// Dispatch: (div_ceil(rows, 256), 1, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PayBuf { uint pay[]; };
+layout(std430, binding = 1) readonly buffer ScaleBuf { float16_t scales[]; };
+layout(std430, binding = 2) readonly buffer LutBuf { uint vocab_lut_i8[]; };
+layout(std430, binding = 3) readonly buffer InvPermBuf { uint inv_perm[]; };
+layout(std430, binding = 4) readonly buffer InBuf { vec4 x4[]; };
+layout(std430, binding = 5) writeonly buffer OutBuf { float logits[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint rows;
+    uint hidden;
+    uint tier;        // 0=fp16, 1=q4 g128, 2=q3 1536B sb g128
+    uint perm_offset;
+    float softcap;
+} pc;
+
+const float LLOYD4[16] = float[16](
+    -2.732758, -2.069208, -1.618241, -1.256414,
+    -0.942499, -0.656881, -0.388125, -0.128421,
+     0.128421,  0.388125,  0.656881,  0.942499,
+     1.256414,  1.618241,  2.069208,  2.732758
+);
+
+const float LLOYD3[8] = float[8](
+    -2.151946, -1.343909, -0.756005, -0.245094,
+     0.245094,  0.756005,  1.343909,  2.151946
+);
+
+shared uint s_p[256]; // 1 KB LDS
+
+float softcap_fn(float v) {
+    return (pc.softcap <= 0.0) ? v : (tanh(v / pc.softcap) * pc.softcap);
+}
+
+float dot8_q4p(uint pk, uint cb) {
+    vec2 v0 = unpackHalf2x16(s_p[ pk         & 0xFFu]);
+    vec2 v1 = unpackHalf2x16(s_p[(pk >>  8u) & 0xFFu]);
+    vec2 v2 = unpackHalf2x16(s_p[(pk >> 16u) & 0xFFu]);
+    vec2 v3 = unpackHalf2x16(s_p[(pk >> 24u) & 0xFFu]);
+    uint xbi = cb >> 2;
+    return dot(vec4(v0, v1), x4[xbi]) + dot(vec4(v2, v3), x4[xbi + 1u]);
+}
+
+float dot16_q3p(uint lo_w, uint hi_w, uint cb) {
+    uint xbi = cb >> 2;
+    vec2 v0 = unpackHalf2x16(s_p[( lo_w         & 0xFu) | (( hi_w         & 3u) << 4u)]);
+    vec2 v1 = unpackHalf2x16(s_p[((lo_w >>  4u) & 0xFu) | (((hi_w >>  2u) & 3u) << 4u)]);
+    vec2 v2 = unpackHalf2x16(s_p[((lo_w >>  8u) & 0xFu) | (((hi_w >>  4u) & 3u) << 4u)]);
+    vec2 v3 = unpackHalf2x16(s_p[((lo_w >> 12u) & 0xFu) | (((hi_w >>  6u) & 3u) << 4u)]);
+    vec2 v4 = unpackHalf2x16(s_p[((lo_w >> 16u) & 0xFu) | (((hi_w >>  8u) & 3u) << 4u)]);
+    vec2 v5 = unpackHalf2x16(s_p[((lo_w >> 20u) & 0xFu) | (((hi_w >> 10u) & 3u) << 4u)]);
+    vec2 v6 = unpackHalf2x16(s_p[((lo_w >> 24u) & 0xFu) | (((hi_w >> 12u) & 3u) << 4u)]);
+    vec2 v7 = unpackHalf2x16(s_p[((lo_w >> 28u) & 0xFu) | (((hi_w >> 14u) & 3u) << 4u)]);
+    return dot(vec4(v0, v1), x4[xbi + 0u]) + dot(vec4(v2, v3), x4[xbi + 1u])
+         + dot(vec4(v4, v5), x4[xbi + 2u]) + dot(vec4(v6, v7), x4[xbi + 3u]);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = (gl_WorkGroupID.x << 8) + tid;
+    bool valid = (row < pc.rows);
+    float acc = 0.0;
+
+    if (pc.tier == 1u) {
+        s_p[tid] = packHalf2x16(vec2(LLOYD4[tid & 15u], LLOYD4[tid >> 4u]));
+        barrier();
+        if (valid) {
+            uint rt = row >> 5, rl = row & 31u;
+            uint n_ct = pc.hidden >> 6, n_grp = pc.hidden >> 7;
+            uint rt_base = rt * n_ct * 256u + rl * 4u;
+            uint sc_base = rt * n_grp * 32u + rl;
+            for (uint ct = 0u; ct < n_ct; ++ct) {
+                uint cb = ct << 6, b0 = rt_base + ct * 256u, b1 = b0 + 128u;
+                float sc = float(scales[sc_base + (ct >> 1) * 32u]);
+                float ls = dot8_q4p(pay[b0 + 0u], cb +  0u) + dot8_q4p(pay[b0 + 1u], cb +  8u)
+                         + dot8_q4p(pay[b0 + 2u], cb + 16u) + dot8_q4p(pay[b0 + 3u], cb + 24u)
+                         + dot8_q4p(pay[b1 + 0u], cb + 32u) + dot8_q4p(pay[b1 + 1u], cb + 40u)
+                         + dot8_q4p(pay[b1 + 2u], cb + 48u) + dot8_q4p(pay[b1 + 3u], cb + 56u);
+                acc = fma(ls, sc, acc);
+            }
+        }
+    } else if (pc.tier == 2u) {
+        if (tid < 64u) {
+            uint a = (tid & 3u) | (((tid >> 4u) & 1u) << 2u);
+            uint b = ((tid >> 2u) & 3u) | (((tid >> 5u) & 1u) << 2u);
+            s_p[tid] = packHalf2x16(vec2(LLOYD3[a], LLOYD3[b]));
+        }
+        barrier();
+        if (valid) {
+            uint rt = row >> 5, rl = row & 31u;
+            uint n_ct = pc.hidden >> 7;
+            uint rt_base = rt * n_ct * 384u;
+            uint sc_base = rt * n_ct * 32u + rl;
+            for (uint ct = 0u; ct < n_ct; ++ct) {
+                uint sb = rt_base + ct * 384u, cb = ct << 7;
+                uint lo0 = sb + rl * 4u, lo1 = lo0 + 128u, hi = sb + 256u + rl * 4u;
+                uint h0 = pay[hi + 0u], h1 = pay[hi + 1u], h2 = pay[hi + 2u], h3 = pay[hi + 3u];
+                float sc = float(scales[sc_base + ct * 32u]);
+                float ls = dot16_q3p(pay[lo0 + 0u], h0,        cb +   0u)
+                         + dot16_q3p(pay[lo0 + 1u], h0 >> 16u, cb +  16u)
+                         + dot16_q3p(pay[lo0 + 2u], h1,        cb +  32u)
+                         + dot16_q3p(pay[lo0 + 3u], h1 >> 16u, cb +  48u)
+                         + dot16_q3p(pay[lo1 + 0u], h2,        cb +  64u)
+                         + dot16_q3p(pay[lo1 + 1u], h2 >> 16u, cb +  80u)
+                         + dot16_q3p(pay[lo1 + 2u], h3,        cb +  96u)
+                         + dot16_q3p(pay[lo1 + 3u], h3 >> 16u, cb + 112u);
+                acc = fma(ls, sc, acc);
+            }
+        }
+    } else if (valid) {
+        uint words = pc.hidden >> 1, base = row * words;
+        for (uint w = 0u; w < words; w += 2u) {
+            acc += dot(vec4(unpackHalf2x16(pay[base + w]), unpackHalf2x16(pay[base + w + 1u])), x4[w >> 1]);
+        }
+    }
+
+    if (valid) logits[inv_perm[pc.perm_offset + row]] = softcap_fn(acc);
+}

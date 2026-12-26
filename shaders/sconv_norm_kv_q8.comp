@@ -1,0 +1,100 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Fused K/V causal k=4 sconv + per-head norm/L2-clip + Q8_0 (g32) ring KV-cache write!
+// Ring slot = pos % ring_cap (1024 for local SWA layers, max_seq_cap for global layers).
+// Packing per KV head (128 dims):
+//   kv_q:  32 uints (128 int8 bytes) at slot * 256 + h * 32 + tid
+//   kv_sc:  4 fp16 scales            at slot *  32 + h *  4 + wave
+// Dispatch: (num_kv_heads, 1, 1), local_size_x = 128.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf { float x[]; };
+layout(std430, binding = 1) readonly buffer WeightBuf { float w[]; };
+layout(std430, binding = 2) buffer StateBuf { float state[]; };
+layout(std430, binding = 3) readonly buffer DynWBuf { float dyn_w[]; };
+layout(std430, binding = 4) writeonly buffer KvQBuf { uint kv_q[]; };
+layout(std430, binding = 5) writeonly buffer KvScBuf { float16_t kv_sc[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint dim;        // 1024
+    uint is_dynamic; // 0 = local static, 1 = global dynamic
+    uint head_dim;   // 128
+    uint norm_mode;  // 0 = RMSNorm (V), 2 = L2-clip (K)
+    float eps;
+    float l2_clip;
+    uint pos;
+    uint ring_cap;
+} pc;
+
+shared float s_wave[4];
+shared float s_scale;
+shared uint  s_q[128];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5u;
+    uint i = h * pc.head_dim + tid;
+    if (i >= pc.dim) return;
+
+    uint sb = i * 3u;
+    uint wb = i * 4u;
+    float s0 = state[sb + 0u];
+    float s1 = state[sb + 1u];
+    float s2 = state[sb + 2u];
+    float cur = x[i];
+    float val;
+    if (pc.is_dynamic != 0u) {
+        uint db = h * 4u;
+        float conv = cur * (w[wb + 0u] + dyn_w[db + 0u])
+                   + s2  * (w[wb + 1u] + dyn_w[db + 1u])
+                   + s1  * (w[wb + 2u] + dyn_w[db + 2u])
+                   + s0  * (w[wb + 3u] + dyn_w[db + 3u]);
+        val = (conv + cur) * (1.0 / 3.0);
+    } else {
+        float conv = s0 * w[wb + 0u] + s1 * w[wb + 1u] + s2 * w[wb + 2u] + cur * w[wb + 3u];
+        val = (conv + cur) * inversesqrt(5.0);
+    }
+    state[sb + 0u] = s1;
+    state[sb + 1u] = s2;
+    state[sb + 2u] = cur;
+
+    float wsq = subgroupAdd(val * val);
+    if (lane == 0u) s_wave[wave] = wsq;
+    barrier();
+    if (wave == 0u) {
+        float tot = subgroupAdd((lane < 4u) ? s_wave[lane] : 0.0);
+        if (lane == 0u) {
+            if (pc.norm_mode == 0u) {
+                s_scale = inversesqrt(tot / float(pc.head_dim) + pc.eps);
+            } else if (pc.l2_clip > 0.0) {
+                s_scale = min(1.0, pc.l2_clip / (sqrt(tot) + 1e-6));
+            } else {
+                s_scale = 1.0;
+            }
+        }
+    }
+    barrier();
+
+    float v = val * s_scale;
+    float am = subgroupMax(abs(v));
+    float16_t sc_h = float16_t((am > 1e-12) ? (am * (1.0 / 127.0)) : 0.0);
+    float inv_sc = (float(sc_h) > 0.0) ? (1.0 / float(sc_h)) : 0.0;
+    s_q[tid] = uint(clamp(int(round(v * inv_sc)), -127, 127) & 0xFF);
+    barrier();
+
+    uint slot = pc.pos & (pc.ring_cap - 1u);
+    if (tid < 32u) {
+        uint b = tid << 2u;
+        uint pk = s_q[b + 0u] | (s_q[b + 1u] << 8u) | (s_q[b + 2u] << 16u) | (s_q[b + 3u] << 24u);
+        kv_q[slot * (pc.dim >> 2u) + h * 32u + tid] = pk;
+    }
+    if (lane == 0u) {
+        kv_sc[slot * (pc.dim >> 5u) + h * 4u + wave] = sc_h;
+    }
+}

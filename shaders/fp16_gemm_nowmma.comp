@@ -1,0 +1,142 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Portable non-WMMA fallback for batched fp16/fp32 GEMM (Intel Arc, RDNA2, older Vulkan 1.3 GPUs).
+// Matches fp16_gemm.comp bindings, push constants, and dispatch grid: (div_ceil(rows, 32), div_ceil(T, 64), 1).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WBuf16 { uvec4 w16_4[]; };
+layout(std430, binding = 1) readonly buffer WBuf32 { float w32[]; };
+layout(std430, binding = 2) readonly buffer InBuf { vec4 x4[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float y[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint rows;
+    uint cols;
+    uint T;
+    uint is_fp32;
+    uint act_mode; // 0=none, 1=sigmoid, 2=silu, 3=tanh
+} pc;
+
+const uint WS = 72u;
+
+shared float16_t s_W[32u * WS];
+shared float16_t s_X[64u * WS];
+
+float act(float sum) {
+    if (pc.act_mode == 1u) return 1.0 / (1.0 + exp(-sum));
+    if (pc.act_mode == 2u) return sum / (1.0 + exp(-sum));
+    if (pc.act_mode == 3u) return tanh(sum);
+    return sum;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint r0 = gl_WorkGroupID.x << 5u;
+    const uint t0 = gl_WorkGroupID.y << 6u;
+    const uint tm = (t0 < pc.T) ? min(64u, pc.T - t0) : 0u;
+    if (tm == 0u || r0 >= pc.rows) return;
+
+    const uint c4 = pc.cols >> 2u;
+    const uint n8 = pc.cols >> 3u;
+    // 128 threads = 8 row-groups of 4 (=32 rows) x 16 tok-groups of 4 (=64 toks)
+    const uint tx = tid & 15u;
+    const uint ty = tid >> 4u;
+
+    float acc[4][4];
+    for (uint m = 0u; m < 4u; ++m)
+        for (uint n = 0u; n < 4u; ++n)
+            acc[m][n] = 0.0;
+
+    for (uint kb = 0u; kb < pc.cols; kb += 64u) {
+        if (pc.is_fp32 != 0u) {
+            for (uint i = tid; i < 32u * 16u; i += 128u) {
+                uint rr = i >> 4u;
+                uint j4 = i & 15u;
+                uint col = kb + (j4 << 2u);
+                uint dst = rr * WS + (j4 << 2u);
+                if (r0 + rr < pc.rows && col + 3u < pc.cols) {
+                    uint wb = (r0 + rr) * pc.cols + col;
+                    s_W[dst + 0u] = float16_t(w32[wb + 0u]);
+                    s_W[dst + 1u] = float16_t(w32[wb + 1u]);
+                    s_W[dst + 2u] = float16_t(w32[wb + 2u]);
+                    s_W[dst + 3u] = float16_t(w32[wb + 3u]);
+                } else {
+                    s_W[dst + 0u] = float16_t(0.0); s_W[dst + 1u] = float16_t(0.0);
+                    s_W[dst + 2u] = float16_t(0.0); s_W[dst + 3u] = float16_t(0.0);
+                }
+            }
+        } else {
+            uint kb8 = kb >> 3u;
+            for (uint i = tid; i < 32u * 8u; i += 128u) {
+                uint rr = i >> 3u;
+                uint j8 = i & 7u;
+                uint dst = rr * WS + (j8 << 3u);
+                if (r0 + rr < pc.rows && kb8 + j8 < n8) {
+                    uvec4 pk = w16_4[(r0 + rr) * n8 + kb8 + j8];
+                    f16vec2 a0 = unpackFloat2x16(pk.x), a1 = unpackFloat2x16(pk.y);
+                    f16vec2 a2 = unpackFloat2x16(pk.z), a3 = unpackFloat2x16(pk.w);
+                    s_W[dst + 0u] = a0.x; s_W[dst + 1u] = a0.y;
+                    s_W[dst + 2u] = a1.x; s_W[dst + 3u] = a1.y;
+                    s_W[dst + 4u] = a2.x; s_W[dst + 5u] = a2.y;
+                    s_W[dst + 6u] = a3.x; s_W[dst + 7u] = a3.y;
+                } else {
+                    for (uint q = 0u; q < 8u; ++q) s_W[dst + q] = float16_t(0.0);
+                }
+            }
+        }
+
+        uint kb4 = kb >> 2u;
+        for (uint i = tid; i < 64u * 16u; i += 128u) {
+            uint tt = i >> 4u;
+            uint j4 = i & 15u;
+            uint dst = tt * WS + (j4 << 2u);
+            if (tt < tm && kb4 + j4 < c4) {
+                vec4 v = x4[(t0 + tt) * c4 + kb4 + j4];
+                s_X[dst + 0u] = float16_t(v.x); s_X[dst + 1u] = float16_t(v.y);
+                s_X[dst + 2u] = float16_t(v.z); s_X[dst + 3u] = float16_t(v.w);
+            } else {
+                s_X[dst + 0u] = float16_t(0.0); s_X[dst + 1u] = float16_t(0.0);
+                s_X[dst + 2u] = float16_t(0.0); s_X[dst + 3u] = float16_t(0.0);
+            }
+        }
+        barrier();
+
+        const uint r_base = ty * 4u;
+        const uint t_base = tx * 4u;
+        for (uint k = 0u; k < 64u; ++k) {
+            float wv[4];
+            float xv[4];
+            wv[0] = float(s_W[(r_base + 0u) * WS + k]);
+            wv[1] = float(s_W[(r_base + 1u) * WS + k]);
+            wv[2] = float(s_W[(r_base + 2u) * WS + k]);
+            wv[3] = float(s_W[(r_base + 3u) * WS + k]);
+            xv[0] = float(s_X[(t_base + 0u) * WS + k]);
+            xv[1] = float(s_X[(t_base + 1u) * WS + k]);
+            xv[2] = float(s_X[(t_base + 2u) * WS + k]);
+            xv[3] = float(s_X[(t_base + 3u) * WS + k]);
+            for (uint m = 0u; m < 4u; ++m) {
+                acc[m][0] = fma(wv[m], xv[0], acc[m][0]);
+                acc[m][1] = fma(wv[m], xv[1], acc[m][1]);
+                acc[m][2] = fma(wv[m], xv[2], acc[m][2]);
+                acc[m][3] = fma(wv[m], xv[3], acc[m][3]);
+            }
+        }
+        barrier();
+    }
+
+    const uint r_base = ty * 4u;
+    const uint t_base = tx * 4u;
+    for (uint n = 0u; n < 4u; ++n) {
+        uint tt = t_base + n;
+        if (tt >= tm) continue;
+        uint out_b = (t0 + tt) * pc.rows + r0 + r_base;
+        for (uint m = 0u; m < 4u; ++m) {
+            if (r0 + r_base + m < pc.rows) {
+                y[out_b + m] = act(acc[m][n]);
+            }
+        }
+    }
+}

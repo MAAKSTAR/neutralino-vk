@@ -1,0 +1,68 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Per-head norm / scale / L2-clip / optional log-scaling matching Inkling2Loop:
+//   norm_mode 0: unweighted RMSNorm (no gamma, no clip)              [v_proj]
+//   norm_mode 1: scale * x -> L2 clip -> extra_scale (no RMSNorm!)   [q_proj, rel_proj]
+//   norm_mode 2: L2 clip only (no RMSNorm, no gamma)                 [k_proj]
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf { float x[]; };
+layout(std430, binding = 1) readonly buffer GammaBuf { float gamma[]; };
+layout(std430, binding = 2) writeonly buffer OutBuf { float y[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint num_heads;
+    uint head_dim;
+    float eps;
+    uint norm_mode;
+    float l2_clip;     // <= 0 disables
+    float extra_scale; // log_scale (1.0 when disabled or seq_len <= 8192)
+} pc;
+
+shared float s_wave[4];
+shared float s_scale;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+    if (h >= pc.num_heads) return;
+
+    uint g_base = h * pc.head_dim;
+    uint base = (tok * pc.num_heads + h) * pc.head_dim;
+    float val = (tid < pc.head_dim) ? x[base + tid] : 0.0;
+
+    if (pc.norm_mode == 0u) {
+        float wsum = subgroupAdd(val * val);
+        if (lane == 0u) s_wave[wave] = wsum;
+        barrier();
+        if (wave == 0u) {
+            float tot = subgroupAdd((lane < 4u) ? s_wave[lane] : 0.0);
+            if (lane == 0u) s_scale = inversesqrt(tot / float(pc.head_dim) + pc.eps);
+        }
+        barrier();
+        if (tid < pc.head_dim) val *= s_scale;
+    } else if (pc.norm_mode == 1u) {
+        if (tid < pc.head_dim) val *= gamma[g_base + tid];
+    }
+
+    if (pc.norm_mode != 0u && pc.l2_clip > 0.0) {
+        float wsq = subgroupAdd(val * val);
+        if (lane == 0u) s_wave[wave] = wsq;
+        barrier();
+        if (wave == 0u) {
+            float l2 = sqrt(subgroupAdd((lane < 4u) ? s_wave[lane] : 0.0));
+            if (lane == 0u) s_scale = min(1.0, pc.l2_clip / (l2 + 1e-6));
+        }
+        barrier();
+        if (tid < pc.head_dim) val *= s_scale;
+    }
+
+    if (tid < pc.head_dim) {
+        y[base + tid] = val * pc.extra_scale;
+    }
+}

@@ -1,0 +1,85 @@
+#version 460
+
+// Groups (tok, slot) MoE routing picks by (rate 4..8, exp_id) so each active expert
+// decodes its trellis weights ONCE across the entire batch T!
+// Outputs:
+//   grp_hdr[r * 128 + g] = uvec4(exp_id, pair_off, count, 0)
+//   pairs[pair_off + k]  = (tok << 8) | slot
+//   ind[r * 3 + 0..2]    = (gx_rows, n_groups[r], 1) for vkCmdDispatchIndirect
+// Dispatch: (1, 1, 1).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer MetaBuf { uvec4 meta[]; };
+layout(std430, binding = 1) readonly buffer TopIdxBuf { uint top_idx[]; };
+layout(std430, binding = 2) writeonly buffer GrpHdrBuf { uvec4 grp_hdr[]; };
+layout(std430, binding = 3) writeonly buffer PairBuf { uint pairs[]; };
+layout(std430, binding = 4) writeonly buffer IndBuf { uint ind[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint T;
+    uint top_k;     // 8
+    uint is_down;   // 0=gu, 1=dn
+    uint gx_rows;   // div_ceil(hidden, 256) = 9
+} pc;
+
+shared uint s_cnt[128];
+shared uint s_off[128];
+shared uint s_rate[128];
+shared uint s_grp_idx[128];
+shared uint s_rate_base[5];
+shared uint s_rate_ngrp[5];
+
+void main() {
+    uint e = gl_LocalInvocationID.x;
+    uint n_pairs = pc.T * pc.top_k;
+
+    uvec4 m = meta[e];
+    uint bits = (pc.is_down == 0u) ? m.x : m.y;
+    s_rate[e] = bits - 4u;
+    s_cnt[e] = 0u;
+    barrier();
+
+    // Parallel count over all (tok, slot) pairs
+    for (uint i = e; i < n_pairs; i += 128u) {
+        uint eid = top_idx[i];
+        atomicAdd(s_cnt[eid], 1u);
+    }
+    barrier();
+
+    // Single-thread prefix sum across 128 experts grouped by rate 0..4 (tiny: 128 iters!)
+    if (e == 0u) {
+        uint cur_pair = 0u;
+        for (uint r = 0u; r < 5u; ++r) {
+            s_rate_base[r] = cur_pair;
+            uint ng = 0u;
+            for (uint id = 0u; id < 128u; ++id) {
+                if (s_rate[id] == r && s_cnt[id] > 0u) {
+                    s_off[id] = cur_pair;
+                    s_grp_idx[id] = ng;
+                    grp_hdr[r * 128u + ng] = uvec4(id, cur_pair, s_cnt[id], 0u);
+                    cur_pair += s_cnt[id];
+                    ++ng;
+                }
+            }
+            s_rate_ngrp[r] = ng;
+            ind[r * 3u + 0u] = pc.gx_rows;
+            ind[r * 3u + 1u] = ng;
+            ind[r * 3u + 2u] = 1u;
+            s_cnt[r] = 0u; // reuse first 5 entries as zeroed write cursors? No, need 128 cursors!
+        }
+    }
+    barrier();
+
+    // Reset per-expert write cursors cleanly
+    s_cnt[e] = 0u;
+    barrier();
+
+    for (uint i = e; i < n_pairs; i += 128u) {
+        uint tok = i / pc.top_k;
+        uint slot = i - tok * pc.top_k;
+        uint eid = top_idx[i];
+        uint dst = s_off[eid] + atomicAdd(s_cnt[eid], 1u);
+        pairs[dst] = (tok << 8u) | slot;
+    }
+}

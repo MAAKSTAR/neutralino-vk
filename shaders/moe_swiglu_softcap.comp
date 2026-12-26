@@ -1,0 +1,30 @@
+#version 460
+
+// Fused MoE Gate/Up Softcap + SiLU activation (supports batched top-8 via WorkGroupID.y):
+//   g = gate_cap * tanh(gate[i] / gate_cap)
+//   u = up_cap   * tanh(up[i]   / up_cap)
+//   out[slot * inter + i] = (g / (1.0 + exp(-g))) * u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer GateUpBuf { float gu[]; };
+layout(std430, binding = 1) writeonly buffer OutBuf { float out_buf[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint inter;
+    float gate_cap; // 4.0
+    float up_cap;   // 25.0
+} pc;
+
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint slot = gl_WorkGroupID.y;
+    if (i >= pc.inter) return;
+
+    uint in_base = slot * (pc.inter * 2u);
+    float g_raw = gu[in_base + i];
+    float u_raw = gu[in_base + pc.inter + i];
+    float g = pc.gate_cap * tanh(g_raw / pc.gate_cap) * (1.0 / (1.0 + exp(-g_raw)));
+    float u = pc.up_cap * tanh(u_raw / pc.up_cap);
+    out_buf[slot * pc.inter + i] = g * u;
+}

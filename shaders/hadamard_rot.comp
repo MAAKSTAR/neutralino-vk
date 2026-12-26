@@ -1,0 +1,161 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Subgroup-accelerated FWHT Incoherence Rotation (+ optional symmetric int8 uvec4 quantization):
+// Uses subgroupShuffleXor for butterfly stages s=0..4 (ZERO LDS traffic, ZERO barriers!)
+// Cuts workgroup barriers from 8-10 down to 3-5 per Hadamard call!
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf { float x[]; };
+layout(std430, binding = 1) readonly buffer SgBuf { float sg[]; };
+layout(std430, binding = 2) readonly buffer QBuf { float Q[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float y[]; };
+layout(std430, binding = 4) writeonly buffer OutI8Buf { uvec4 out_i8[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint n;
+    uint K;
+    uint B;          // 128, 256, or 1024
+    uint inverse_q;
+    uint write_i8;
+} pc;
+
+shared float s_buf[3072];
+shared float s_out[2304];
+shared float s_q[81];
+shared float s_max[8];
+shared float s_xs;
+
+void fwht_fast(uint tid, uint logB) {
+    // Stages s=0..4 stay completely inside each wave32 via subgroupShuffleXor!
+    uint lane = tid & 31u;
+    for (uint base = tid; base < pc.n; base += 256u) {
+        float v = s_buf[base];
+        float v1 = subgroupShuffleXor(v, 1u);
+        v = ((lane & 1u) == 0u) ? (v + v1) : (v1 - v);
+        float v2 = subgroupShuffleXor(v, 2u);
+        v = ((lane & 2u) == 0u) ? (v + v2) : (v2 - v);
+        float v4 = subgroupShuffleXor(v, 4u);
+        v = ((lane & 4u) == 0u) ? (v + v4) : (v4 - v);
+        float v8 = subgroupShuffleXor(v, 8u);
+        v = ((lane & 8u) == 0u) ? (v + v8) : (v8 - v);
+        float v16 = subgroupShuffleXor(v, 16u);
+        v = ((lane & 16u) == 0u) ? (v + v16) : (v16 - v);
+        s_buf[base] = v;
+    }
+    barrier();
+
+    uint logHalfB = logB - 1u;
+    uint halfB_mask = (pc.B >> 1) - 1u;
+    uint pair_count = pc.n >> 1;
+    for (uint s = 5u; s < logB; ++s) {
+        uint len = 1u << s;
+        uint len_mask = len - 1u;
+        for (uint p = tid; p < pair_count; p += 256u) {
+            uint block = p >> logHalfB;
+            uint in_blk = p & halfB_mask;
+            uint grp = in_blk >> s;
+            uint off = in_blk & len_mask;
+            uint i0 = (block << logB) + (grp << (s + 1u)) + off;
+            uint i1 = i0 + len;
+            float a = s_buf[i0];
+            float b = s_buf[i1];
+            s_buf[i0] = a + b;
+            s_buf[i1] = a - b;
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint slot = gl_WorkGroupID.y;
+    uint batch_off = slot * pc.n;
+    float h_scale = inversesqrt(float(pc.B));
+    uint k2 = pc.K * pc.K;
+    if (tid < k2) s_q[tid] = Q[tid];
+    barrier();
+
+    uint logB = uint(findMSB(pc.B));
+    uint b_mask = pc.B - 1u;
+
+    if (pc.inverse_q == 0u) {
+        for (uint i = tid; i < pc.n; i += 256u) {
+            s_buf[i] = x[batch_off + i] * sg[i];
+        }
+        barrier();
+        fwht_fast(tid, logB);
+
+        if (pc.write_i8 != 0u) {
+            float lm = 0.0;
+            for (uint i = tid; i < pc.n; i += 256u) {
+                uint row_k = i >> logB;
+                uint col_b = i & b_mask;
+                uint qbase = row_k * pc.K;
+                float acc = 0.0;
+                for (uint m = 0u; m < pc.K; ++m) {
+                    acc = fma(s_q[qbase + m], s_buf[(m << logB) + col_b], acc);
+                }
+                float v = acc * h_scale;
+                s_out[i] = v;
+                lm = max(lm, abs(v));
+            }
+            float wm = subgroupMax(lm);
+            if ((tid & 31u) == 0u) s_max[tid >> 5] = wm;
+            barrier();
+            uint ob0 = slot * 145u;
+            if (tid == 0u) {
+                float am = max(max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3])),
+                               max(max(s_max[4], s_max[5]), max(s_max[6], s_max[7])));
+                float xs = (am > 1e-12) ? (127.0 / am) : 0.0;
+                s_xs = xs;
+                float xd = (xs > 0.0) ? (1.0 / xs) : 0.0;
+                out_i8[ob0 + 144u] = uvec4(floatBitsToUint(xd), 0u, 0u, 0u);
+            }
+            barrier();
+            float xs = s_xs;
+            uint n16 = pc.n >> 4;
+            for (uint i = tid; i < n16; i += 256u) {
+                uint cb = i << 4;
+                uvec4 pk;
+                for (uint g = 0u; g < 4u; ++g) {
+                    uint o = cb + (g << 2);
+                    int a = clamp(int(round(s_out[o + 0u] * xs)), -127, 127) & 0xFF;
+                    int b = clamp(int(round(s_out[o + 1u] * xs)), -127, 127) & 0xFF;
+                    int c = clamp(int(round(s_out[o + 2u] * xs)), -127, 127) & 0xFF;
+                    int d = clamp(int(round(s_out[o + 3u] * xs)), -127, 127) & 0xFF;
+                    pk[g] = uint(a | (b << 8) | (c << 16) | (d << 24));
+                }
+                out_i8[ob0 + i] = pk;
+            }
+        } else {
+            for (uint i = tid; i < pc.n; i += 256u) {
+                uint row_k = i >> logB;
+                uint col_b = i & b_mask;
+                uint qbase = row_k * pc.K;
+                float acc = 0.0;
+                for (uint m = 0u; m < pc.K; ++m) {
+                    acc = fma(s_q[qbase + m], s_buf[(m << logB) + col_b], acc);
+                }
+                y[batch_off + i] = acc * h_scale;
+            }
+        }
+    } else {
+        for (uint i = tid; i < pc.n; i += 256u) {
+            uint row_k = i >> logB;
+            uint col_b = i & b_mask;
+            float acc = 0.0;
+            for (uint m = 0u; m < pc.K; ++m) {
+                acc = fma(s_q[m * pc.K + row_k], x[batch_off + (m << logB) + col_b], acc);
+            }
+            s_buf[i] = acc;
+        }
+        barrier();
+        fwht_fast(tid, logB);
+        for (uint i = tid; i < pc.n; i += 256u) {
+            y[batch_off + i] = s_buf[i] * h_scale * sg[i];
+        }
+    }
+}

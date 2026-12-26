@@ -1,0 +1,78 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused K/V causal k=4 sconv + per-head norm/L2-clip + direct KV-cache write!
+// Eliminates 2 head_norm_clip + 2 copy_f32 + 2 full-GPU barriers per pass (= 192 dispatches + 96 barriers/tok!).
+// Dispatch: (num_kv_heads, 1, 1), local_size_x = 128 (= head_dim).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf { float x[]; };       // [kv_dim]
+layout(std430, binding = 1) readonly buffer WeightBuf { float w[]; };   // [kv_dim, 4]
+layout(std430, binding = 2) buffer StateBuf { float state[]; };          // [kv_dim, 3]
+layout(std430, binding = 3) readonly buffer DynWBuf { float dyn_w[]; };  // [num_kv_heads, 4]
+layout(std430, binding = 4) writeonly buffer KvCacheBuf { float kv[]; }; // [seq_cap, kv_dim]
+
+layout(push_constant) uniform PushConsts {
+    uint dim;        // 1024
+    uint is_dynamic; // 0 = local static, 1 = global dynamic
+    uint head_dim;   // 128
+    uint norm_mode;  // 0 = RMSNorm (V), 2 = L2-clip (K)
+    float eps;       // 1e-6
+    float l2_clip;   // 22.6274 (K) or 0 (V)
+    uint pos;        // token position in KV cache
+} pc;
+
+shared float s_wave[4];
+shared float s_scale;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+    uint i = h * pc.head_dim + tid;
+    if (i >= pc.dim) return;
+
+    uint sb = i * 3u;
+    uint wb = i * 4u;
+    float s0 = state[sb + 0u];
+    float s1 = state[sb + 1u];
+    float s2 = state[sb + 2u];
+    float cur = x[i];
+    float val;
+    if (pc.is_dynamic != 0u) {
+        uint db = h * 4u;
+        float conv = cur * (w[wb + 0u] + dyn_w[db + 0u])
+                   + s2  * (w[wb + 1u] + dyn_w[db + 1u])
+                   + s1  * (w[wb + 2u] + dyn_w[db + 2u])
+                   + s0  * (w[wb + 3u] + dyn_w[db + 3u]);
+        val = (conv + cur) * (1.0 / 3.0);
+    } else {
+        float conv = s0 * w[wb + 0u] + s1 * w[wb + 1u] + s2 * w[wb + 2u] + cur * w[wb + 3u];
+        val = (conv + cur) * inversesqrt(5.0);
+    }
+    state[sb + 0u] = s1;
+    state[sb + 1u] = s2;
+    state[sb + 2u] = cur;
+
+    // Fused per-head RMSNorm (V) or L2 clip (K)
+    float wsq = subgroupAdd(val * val);
+    if (lane == 0u) s_wave[wave] = wsq;
+    barrier();
+    if (wave == 0u) {
+        float tot = subgroupAdd((lane < 4u) ? s_wave[lane] : 0.0);
+        if (lane == 0u) {
+            if (pc.norm_mode == 0u) {
+                s_scale = inversesqrt(tot / float(pc.head_dim) + pc.eps);
+            } else if (pc.l2_clip > 0.0) {
+                s_scale = min(1.0, pc.l2_clip / (sqrt(tot) + 1e-6));
+            } else {
+                s_scale = 1.0;
+            }
+        }
+    }
+    barrier();
+
+    kv[pc.pos * pc.dim + i] = val * s_scale;
+}

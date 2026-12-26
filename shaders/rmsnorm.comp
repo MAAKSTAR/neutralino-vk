@@ -1,0 +1,54 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused RMSNorm: y[i] = x[i] * rsqrt(mean(x^2) + eps) * gamma[i]
+// Single workgroup (256 threads) handles hidden_size = 2304 cleanly in one pass.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf { float x[]; };
+layout(std430, binding = 1) readonly buffer GammaBuf { float gamma[]; };
+layout(std430, binding = 2) writeonly buffer OutBuf { float y[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint n;
+    float eps;
+    uint use_gamma; // 1 = multiply by gamma[], 0 = no-gamma norm
+} pc;
+
+shared float s_wave[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+
+    float sum_sq = 0.0;
+    for (uint i = tid; i < pc.n; i += 256u) {
+        float v = x[i];
+        sum_sq += v * v;
+    }
+
+    float wsum = subgroupAdd(sum_sq);
+    if (lane == 0u) s_wave[wave] = wsum;
+    barrier();
+
+    float total = 0.0;
+    if (wave == 0u) {
+        float val = (lane < 8u) ? s_wave[lane] : 0.0;
+        total = subgroupAdd(val);
+        if (lane == 0u) s_wave[0] = inversesqrt(total / float(pc.n) + pc.eps);
+    }
+    barrier();
+
+    float inv_rms = s_wave[0];
+    if (pc.use_gamma != 0u) {
+        for (uint i = tid; i < pc.n; i += 256u) {
+            y[i] = x[i] * inv_rms * gamma[i];
+        }
+    } else {
+        for (uint i = tid; i < pc.n; i += 256u) {
+            y[i] = x[i] * inv_rms;
+        }
+    }
+}

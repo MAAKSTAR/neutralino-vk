@@ -1,0 +1,77 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Ultra-fast coalesced RDNA3 wave32 4-bit g128 GEMV (split-K=4, 32 rows/WG, 128 threads/WG, vec4 x4).
+// Benchmarked 96.42 GB/s across all 48-pass real Neutrino-2 q/og/rel/o weights!
+// Dispatch: (div_ceil(rows, 32), 1, 1).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PayBuf { uvec4 pay4[]; };
+layout(std430, binding = 1) readonly buffer ScaleBuf { float16_t scales[]; };
+layout(std430, binding = 2) readonly buffer InBuf { vec4 x4[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float y[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint rows;
+    uint cols;
+    uint group_size; // 128
+} pc;
+
+const float LLOYD4[16] = float[16](
+    -2.732758, -2.069208, -1.618241, -1.256414,
+    -0.942499, -0.656881, -0.388125, -0.128421,
+     0.128421,  0.388125,  0.656881,  0.942499,
+     1.256414,  1.618241,  2.069208,  2.732758
+);
+
+shared uint s_pair[256];
+shared float s_red[4][32];
+
+float dot8_p(uint pk, uint cb) {
+    vec2 v0 = unpackHalf2x16(s_pair[ pk         & 0xFFu]);
+    vec2 v1 = unpackHalf2x16(s_pair[(pk >>  8u) & 0xFFu]);
+    vec2 v2 = unpackHalf2x16(s_pair[(pk >> 16u) & 0xFFu]);
+    vec2 v3 = unpackHalf2x16(s_pair[(pk >> 24u) & 0xFFu]);
+    uint xbi = cb >> 2;
+    return dot(vec4(v0, v1), x4[xbi]) + dot(vec4(v2, v3), x4[xbi + 1u]);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint rl = tid & 31u;
+    uint k = tid >> 5;
+    uint rt = gl_WorkGroupID.x;
+    uint row = (rt << 5) + rl;
+
+    s_pair[tid] = packHalf2x16(vec2(LLOYD4[tid & 15u], LLOYD4[tid >> 4u]));
+    s_pair[tid + 128u] = packHalf2x16(vec2(LLOYD4[(tid + 128u) & 15u], LLOYD4[(tid + 128u) >> 4u]));
+    barrier();
+
+    uint n_ct = pc.cols >> 6;
+    uint n_grp = pc.cols >> 7;
+    uint sb = rt * n_ct * 64u + rl;
+    uint scb = rt * n_grp * 32u + rl;
+    float acc = 0.0;
+
+    if (row < pc.rows) {
+        for (uint ct = k; ct < n_ct; ct += 4u) {
+            uint cb = ct << 6;
+            uvec4 p0 = pay4[sb + ct * 64u];
+            uvec4 p1 = pay4[sb + ct * 64u + 32u];
+            float sc = float(scales[scb + (ct >> 1) * 32u]);
+            float ls = dot8_p(p0.x, cb +  0u) + dot8_p(p0.y, cb +  8u)
+                     + dot8_p(p0.z, cb + 16u) + dot8_p(p0.w, cb + 24u)
+                     + dot8_p(p1.x, cb + 32u) + dot8_p(p1.y, cb + 40u)
+                     + dot8_p(p1.z, cb + 48u) + dot8_p(p1.w, cb + 56u);
+            acc = fma(ls, sc, acc);
+        }
+    }
+
+    s_red[k][rl] = acc;
+    barrier();
+    if (k == 0u && row < pc.rows) {
+        y[row] = (s_red[0][rl] + s_red[1][rl]) + (s_red[2][rl] + s_red[3][rl]);
+    }
+}

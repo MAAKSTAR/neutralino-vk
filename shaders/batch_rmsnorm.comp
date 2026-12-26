@@ -1,0 +1,49 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Batched RMSNorm across T tokens (gl_WorkGroupID.y = tok).
+// Dispatch: (1, T, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer GammaBuf { vec4 g4[]; };
+layout(std430, binding = 2) writeonly buffer OutBuf { vec4 y4[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint n; // 2304 (multiple of 4)
+    float eps;
+    uint use_gamma;
+} pc;
+
+shared float s_w[8];
+shared float s_ir;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+    uint tok = gl_WorkGroupID.y;
+    uint n4 = pc.n >> 2;
+    uint base = tok * n4;
+
+    float sq = 0.0;
+    for (uint i = tid; i < n4; i += 256u) {
+        vec4 v = x4[base + i];
+        sq += dot(v, v);
+    }
+    float ws = subgroupAdd(sq);
+    if (lane == 0u) s_w[wave] = ws;
+    barrier();
+    if (wave == 0u) {
+        float tot = subgroupAdd((lane < 8u) ? s_w[lane] : 0.0);
+        if (lane == 0u) s_ir = inversesqrt(tot / float(pc.n) + pc.eps);
+    }
+    barrier();
+    float ir = s_ir;
+    for (uint i = tid; i < n4; i += 256u) {
+        vec4 v = x4[base + i] * ir;
+        if (pc.use_gamma != 0u) v *= g4[i];
+        y4[base + i] = v;
+    }
+}

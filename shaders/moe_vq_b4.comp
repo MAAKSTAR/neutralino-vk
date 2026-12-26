@@ -1,0 +1,198 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+
+// Ultra-fast B<=4 grouped MoE VQ speculative-verify kernel!
+// Decodes each active unique expert ONCE (ZERO BN=32 WMMA padding, ZERO epilogue barriers!)
+// and dots against up to 4 routed (tok, slot) pairs sharing that expert in registers.
+// Uses same bindings/grp_hdr/pairs/indirect as moe_vq_gemm.comp (direct drop-in for T<=4!).
+// Dispatch indirect: (div_ceil(rows, 256), n_groups[SPEC_RATE-4], 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PayBuf { uint pay[]; };
+layout(std430, binding = 1) readonly buffer ScaleBuf { float16_t scales[]; };
+layout(std430, binding = 2) readonly buffer MetaBuf { uvec4 meta[]; };
+layout(std430, binding = 3) readonly buffer GrpHdrBuf { uvec4 grp_hdr[]; };
+layout(std430, binding = 4) readonly buffer LutBuf { uint lut_i8_packed[]; };
+layout(std430, binding = 5) readonly buffer InBuf { uvec4 x_i8_4[]; };
+layout(std430, binding = 6) writeonly buffer OutBuf { float y[]; };
+layout(std430, binding = 7) readonly buffer PairBuf { uint pairs[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint rows;
+    uint cols;
+    uint is_down;
+    uint x_per_slot; // 0 = x[tok * 145], 1 = x[(tok * 8 + slot) * 145]
+    uint scale_stride;
+} pc;
+
+shared uint s_lut_r[4096];   // 16 KB LDS: 4 pre-rotated byte tables
+shared uvec2 s_nm16[16];     // 128 B LDS: sign masks
+shared uvec4 s_x[4][144];    // 9,216 B LDS: up to 4 routed token inputs (total 25.3 KB < 32 KB!)
+shared float s_xdq[4];
+shared uint  s_out_idx[4];
+
+u16vec2 h16_p2(u16vec2 s) {
+    s = (s ^ (s >> u16vec2(8))) * u16vec2(0x88B5);
+    s = (s ^ (s >> u16vec2(7))) * u16vec2(0xDB2D);
+    return s ^ (s >> u16vec2(9));
+}
+
+void dp4_grp(uint wa, uint wb, uint sh, uint ci, uint cnt,
+             inout int a0, inout int a1, inout int a2, inout int a3) {
+    u16vec2 ha = h16_p2(u16vec2(uint16_t(wa >> 16u), uint16_t(wa >> sh)));
+    u16vec2 hb = h16_p2(u16vec2(uint16_t(wb >> 16u), uint16_t(wb >> sh)));
+    uint h0 = uint(ha.x), h1 = uint(ha.y), h2 = uint(hb.x), h3 = uint(hb.y);
+    uint p0 = s_lut_r[((h0 & 0x3FFu) << 2u) | (h0 >> 14u)];
+    uint p1 = s_lut_r[((h1 & 0x3FFu) << 2u) | (h1 >> 14u)];
+    uint p2 = s_lut_r[((h2 & 0x3FFu) << 2u) | (h2 >> 14u)];
+    uint p3 = s_lut_r[((h3 & 0x3FFu) << 2u) | (h3 >> 14u)];
+    uvec2 nm0 = s_nm16[(h0 >> 10u) & 0xFu];
+    uvec2 nm1 = s_nm16[(h1 >> 10u) & 0xFu];
+    uvec2 nm2 = s_nm16[(h2 >> 10u) & 0xFu];
+    uvec2 nm3 = s_nm16[(h3 >> 10u) & 0xFu];
+
+    uvec4 x0 = s_x[0][ci];
+    a0 += dotPacked4x8EXT(int(p0), int((x0.x ^ nm0.x) + nm0.y));
+    a0 += dotPacked4x8EXT(int(p1), int((x0.y ^ nm1.x) + nm1.y));
+    a0 += dotPacked4x8EXT(int(p2), int((x0.z ^ nm2.x) + nm2.y));
+    a0 += dotPacked4x8EXT(int(p3), int((x0.w ^ nm3.x) + nm3.y));
+    if (cnt > 1u) {
+        uvec4 x1 = s_x[1][ci];
+        a1 += dotPacked4x8EXT(int(p0), int((x1.x ^ nm0.x) + nm0.y));
+        a1 += dotPacked4x8EXT(int(p1), int((x1.y ^ nm1.x) + nm1.y));
+        a1 += dotPacked4x8EXT(int(p2), int((x1.z ^ nm2.x) + nm2.y));
+        a1 += dotPacked4x8EXT(int(p3), int((x1.w ^ nm3.x) + nm3.y));
+    }
+    if (cnt > 2u) {
+        uvec4 x2 = s_x[2][ci];
+        a2 += dotPacked4x8EXT(int(p0), int((x2.x ^ nm0.x) + nm0.y));
+        a2 += dotPacked4x8EXT(int(p1), int((x2.y ^ nm1.x) + nm1.y));
+        a2 += dotPacked4x8EXT(int(p2), int((x2.z ^ nm2.x) + nm2.y));
+        a2 += dotPacked4x8EXT(int(p3), int((x2.w ^ nm3.x) + nm3.y));
+    }
+    if (cnt > 3u) {
+        uvec4 x3 = s_x[3][ci];
+        a3 += dotPacked4x8EXT(int(p0), int((x3.x ^ nm0.x) + nm0.y));
+        a3 += dotPacked4x8EXT(int(p1), int((x3.y ^ nm1.x) + nm1.y));
+        a3 += dotPacked4x8EXT(int(p2), int((x3.z ^ nm2.x) + nm2.y));
+        a3 += dotPacked4x8EXT(int(p3), int((x3.w ^ nm3.x) + nm3.y));
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 256u + tid;
+    uint grp = gl_WorkGroupID.y;
+    uvec4 gh = grp_hdr[(uint(SPEC_RATE) - 4u) * 128u + grp];
+    uint exp_id = gh.x;
+    uint pair_off = gh.y;
+    uint cnt = gh.z;
+
+    for (uint i = tid; i < 1024u; i += 256u) {
+        uint v = lut_i8_packed[i];
+        s_lut_r[i * 4u + 0u] = v;
+        s_lut_r[i * 4u + 1u] = (v >>  8u) | (v << 24u);
+        s_lut_r[i * 4u + 2u] = (v >> 16u) | (v << 16u);
+        s_lut_r[i * 4u + 3u] = (v >> 24u) | (v <<  8u);
+    }
+    if (tid < 16u) {
+        uint mm = (tid * 0x00204081u) & 0x01010101u;
+        s_nm16[tid] = uvec2((mm << 8u) - mm, mm);
+    }
+    uint n16 = pc.cols >> 4u;
+    uvec4 m = meta[exp_id];
+    uint word_base = ((pc.is_down == 0u) ? m.z : m.w) >> 2u;
+    uint rt = row >> 5u;
+    uint rl = row & 31u;
+    uint n_ct = pc.cols >> 6u;
+    uint rt_word_base = word_base + rt * n_ct * (16u * uint(SPEC_RATE));
+
+    for (uint p0 = 0u; p0 < cnt; p0 += 4u) {
+        uint tm = min(4u, cnt - p0);
+        for (uint j = 0u; j < tm; ++j) {
+            uint pk = pairs[pair_off + p0 + j];
+            uint tok = pk >> 8u;
+            uint slot = pk & 0xFFu;
+            uint xb = (pc.x_per_slot != 0u) ? ((tok * 8u + slot) * 145u) : (tok * 145u);
+            for (uint i = tid; i < n16; i += 256u) s_x[j][i] = x_i8_4[xb + i];
+            if (tid == 0u) {
+                s_xdq[j] = uintBitsToFloat(x_i8_4[xb + 144u].x);
+                s_out_idx[j] = tok * 8u + slot;
+            }
+        }
+        barrier();
+
+        if (row < pc.rows) {
+            int a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+            uint prev = 0u;
+#if SPEC_RATE == 4
+            uint lb = rt_word_base + rl * 2u;
+            for (uint ct = 0u; ct < n_ct; ++ct, lb += 64u) {
+                uint w0 = pay[lb], w1 = pay[lb + 1u];
+                uint cb = ct << 2u;
+                dp4_grp((prev << 20u) | (w0 >> 12u), (prev << 28u) | (w0 >>  4u), 12u, cb + 0u, tm, a0, a1, a2, a3);
+                dp4_grp((w0   <<  4u) | (w1 >> 28u), (w0   << 12u) | (w1 >> 20u), 12u, cb + 1u, tm, a0, a1, a2, a3);
+                dp4_grp((w0   << 20u) | (w1 >> 12u), (w0   << 28u) | (w1 >>  4u), 12u, cb + 2u, tm, a0, a1, a2, a3);
+                dp4_grp( w1   <<  4u,                 w1   << 12u,                12u, cb + 3u, tm, a0, a1, a2, a3);
+                prev = w1;
+            }
+#elif SPEC_RATE == 8
+            uint lb = rt_word_base + rl * 4u;
+            for (uint ct = 0u; ct < n_ct; ++ct, lb += 128u) {
+                uint w0 = pay[lb], w1 = pay[lb + 1u], w2 = pay[lb + 2u], w3 = pay[lb + 3u];
+                uint cb = ct << 2u;
+                dp4_grp((prev << 24u) | (w0 >>  8u), (w0 <<  8u) | (w1 >> 24u), 8u, cb + 0u, tm, a0, a1, a2, a3);
+                dp4_grp((w0   << 24u) | (w1 >>  8u), (w1 <<  8u) | (w2 >> 24u), 8u, cb + 1u, tm, a0, a1, a2, a3);
+                dp4_grp((w1   << 24u) | (w2 >>  8u), (w2 <<  8u) | (w3 >> 24u), 8u, cb + 2u, tm, a0, a1, a2, a3);
+                dp4_grp((w2   << 24u) | (w3 >>  8u),  w3 <<  8u,                8u, cb + 3u, tm, a0, a1, a2, a3);
+                prev = w3;
+            }
+#elif SPEC_RATE == 6
+            uint sb = rt_word_base;
+            for (uint ct = 0u; ct < n_ct; ++ct, sb += 96u) {
+                uint w0 = pay[sb + rl * 2u], w1 = pay[sb + rl * 2u + 1u], w2 = pay[sb + 64u + rl];
+                uint cb = ct << 2u;
+                dp4_grp((prev << 22u) | (w0 >> 10u), (w0 <<  2u) | (w1 >> 30u), 10u, cb + 0u, tm, a0, a1, a2, a3);
+                dp4_grp((w0   << 14u) | (w1 >> 18u), (w0 << 26u) | (w1 >>  6u), 10u, cb + 1u, tm, a0, a1, a2, a3);
+                dp4_grp((w1   <<  6u) | (w2 >> 26u), (w1 << 18u) | (w2 >> 14u), 10u, cb + 2u, tm, a0, a1, a2, a3);
+                dp4_grp((w1   << 30u) | (w2 >>  2u),  w2 << 10u,                10u, cb + 3u, tm, a0, a1, a2, a3);
+                prev = w2;
+            }
+#elif SPEC_RATE == 5
+            uint sb = rt_word_base, ps = (rl & 1u) * 16u, pi = rl >> 1u;
+            for (uint ct = 0u; ct < n_ct; ++ct, sb += 80u) {
+                uint w0 = pay[sb + rl * 2u], w1 = pay[sb + rl * 2u + 1u];
+                uint p16 = (pay[sb + 64u + pi] >> ps) & 0xFFFFu, w2 = p16 << 16u;
+                uint cb = ct << 2u;
+                dp4_grp((prev << 21u) | (w0 >> 11u), (prev << 31u) | (w0 >>  1u), 11u, cb + 0u, tm, a0, a1, a2, a3);
+                dp4_grp((w0   <<  9u) | (w1 >> 23u), (w0   << 19u) | (w1 >> 13u), 11u, cb + 1u, tm, a0, a1, a2, a3);
+                dp4_grp((w0   << 29u) | (w1 >>  3u), (w1   <<  7u) | (w2 >> 25u), 11u, cb + 2u, tm, a0, a1, a2, a3);
+                dp4_grp((w1   << 17u) | (w2 >> 15u), (w1   << 27u) | (w2 >>  5u), 11u, cb + 3u, tm, a0, a1, a2, a3);
+                prev = (w1 << 16u) | p16;
+            }
+#elif SPEC_RATE == 7
+            uint sb = rt_word_base, ps = (rl & 1u) * 16u, pi = rl >> 1u;
+            for (uint ct = 0u; ct < n_ct; ++ct, sb += 112u) {
+                uint w0 = pay[sb + rl * 2u], w1 = pay[sb + rl * 2u + 1u];
+                uint w2 = pay[sb + 64u + rl], p16 = (pay[sb + 96u + pi] >> ps) & 0xFFFFu, w3 = p16 << 16u;
+                uint cb = ct << 2u;
+                dp4_grp((prev << 23u) | (w0 >>  9u), (w0 <<  5u) | (w1 >> 27u), 9u, cb + 0u, tm, a0, a1, a2, a3);
+                dp4_grp((w0   << 19u) | (w1 >> 13u), (w1 <<  1u) | (w2 >> 31u), 9u, cb + 1u, tm, a0, a1, a2, a3);
+                dp4_grp((w1   << 15u) | (w2 >> 17u), (w1 << 29u) | (w2 >>  3u), 9u, cb + 2u, tm, a0, a1, a2, a3);
+                dp4_grp((w2   << 11u) | (w3 >> 21u), (w2 << 25u) | (w3 >>  7u), 9u, cb + 3u, tm, a0, a1, a2, a3);
+                prev = (w2 << 16u) | p16;
+            }
+#endif
+            float rsc = float(scales[exp_id * pc.scale_stride + row]) * (1.0 / 32.0);
+            y[s_out_idx[0] * pc.rows + row] = float(a0) * (rsc * s_xdq[0]);
+            if (tm > 1u) y[s_out_idx[1] * pc.rows + row] = float(a1) * (rsc * s_xdq[1]);
+            if (tm > 2u) y[s_out_idx[2] * pc.rows + row] = float(a2) * (rsc * s_xdq[2]);
+            if (tm > 3u) y[s_out_idx[3] * pc.rows + row] = float(a3) * (rsc * s_xdq[3]);
+        }
+        barrier();
+    }
+}

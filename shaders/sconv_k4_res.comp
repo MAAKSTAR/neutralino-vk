@@ -1,0 +1,31 @@
+#version 460
+
+// Fused post-attention causal k=4 sconv + residual add (h[i] += (conv + x[i]) * rsqrt(5)).
+// Eliminates 44 dispatches + 44 full-GPU barriers/tok on non-block-boundary layers!
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf { float x[]; };
+layout(std430, binding = 1) readonly buffer WeightBuf { float w[]; };
+layout(std430, binding = 2) buffer StateBuf { float state[]; };
+layout(std430, binding = 3) buffer HBuf { float h[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint dim; // 2304
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.dim) return;
+    uint sb = i * 3u;
+    uint wb = i * 4u;
+    float s0 = state[sb + 0u];
+    float s1 = state[sb + 1u];
+    float s2 = state[sb + 2u];
+    float cur = x[i];
+    float conv = fma(s0, w[wb + 0u], fma(s1, w[wb + 1u], fma(s2, w[wb + 2u], cur * w[wb + 3u])));
+    h[i] += (conv + cur) * inversesqrt(5.0);
+    state[sb + 0u] = s1;
+    state[sb + 1u] = s2;
+    state[sb + 2u] = cur;
+}

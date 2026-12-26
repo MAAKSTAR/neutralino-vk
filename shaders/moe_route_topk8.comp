@@ -1,0 +1,105 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Coalesced RDNA3 wave32 MoE Router:
+//   stage=0: logits[e] = dot(gate_w[e], x)     dispatch: (div_ceil(num_experts, 4), 1, 1)
+//   stage=1: sigmoid + bias + parallel Top-8   dispatch: (1, 1, 1)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer GateWBuf { uvec4 gate_w4[]; };
+layout(std430, binding = 1) readonly buffer BiasBuf { float bias[]; };
+layout(std430, binding = 2) readonly buffer InBuf { float x[]; };
+layout(std430, binding = 3) writeonly buffer TopIdxBuf { uint top_idx[]; };
+layout(std430, binding = 4) writeonly buffer TopWtBuf { float top_wt[]; };
+layout(std430, binding = 5) buffer LogitBuf { float logits[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint num_experts;  // 128
+    uint hidden;       // 2304
+    uint top_k;        // 8
+    float route_scale; // 8.0
+    uint stage;        // 0 = GEMV, 1 = Top-K
+} pc;
+
+shared float s_scores[128];
+shared float s_wmax[4];
+shared uint s_widx[4];
+shared uint s_pi[8];
+shared float s_pw[8];
+shared uint s_best;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+
+    if (pc.stage == 0u) {
+        uint e = (gl_WorkGroupID.x << 2) + wave;
+        if (e >= pc.num_experts) return;
+        uint n8 = pc.hidden >> 3;
+        uint base = e * n8;
+        float acc = 0.0;
+        for (uint j = lane; j < n8; j += 32u) {
+            uvec4 pk = gate_w4[base + j];
+            uint cb = j << 3;
+            vec2 v0 = unpackHalf2x16(pk.x);
+            vec2 v1 = unpackHalf2x16(pk.y);
+            vec2 v2 = unpackHalf2x16(pk.z);
+            vec2 v3 = unpackHalf2x16(pk.w);
+            acc = fma(v0.x, x[cb + 0u], fma(v0.y, x[cb + 1u],
+                  fma(v1.x, x[cb + 2u], fma(v1.y, x[cb + 3u],
+                  fma(v2.x, x[cb + 4u], fma(v2.y, x[cb + 5u],
+                  fma(v3.x, x[cb + 6u], fma(v3.y, x[cb + 7u], acc))))))));
+        }
+        float sum = subgroupAdd(acc);
+        if (subgroupElect()) logits[e] = sum;
+        return;
+    }
+
+    float my_score = 0.0;
+    float my_sel = -1e30;
+    if (tid < pc.num_experts) {
+        my_score = 1.0 / (1.0 + exp(-logits[tid]));
+        s_scores[tid] = my_score;
+        my_sel = my_score + bias[tid];
+    }
+    barrier();
+
+    float picked_sum = 0.0;
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        float wm = subgroupMax(my_sel);
+        uint wi = subgroupMin((my_sel == wm) ? tid : 0xFFFFu);
+        if (lane == 0u) {
+            s_wmax[wave] = wm;
+            s_widx[wave] = wi;
+        }
+        barrier();
+        if (tid == 0u) {
+            float bv = s_wmax[0];
+            uint bi = s_widx[0];
+            for (uint w = 1u; w < 4u; ++w) {
+                if (s_wmax[w] > bv || (s_wmax[w] == bv && s_widx[w] < bi)) {
+                    bv = s_wmax[w];
+                    bi = s_widx[w];
+                }
+            }
+            s_best = bi;
+            s_pi[k] = bi;
+            s_pw[k] = s_scores[bi];
+            picked_sum += s_scores[bi];
+        }
+        barrier();
+        if (tid == s_best) my_sel = -1e30;
+    }
+
+    if (tid == 0u) {
+        float inv_sum = pc.route_scale / (picked_sum + 1e-20);
+        for (uint k = 0u; k < pc.top_k; ++k) {
+            top_idx[k] = s_pi[k];
+            top_wt[k] = s_pw[k] * inv_sum;
+        }
+    }
+}

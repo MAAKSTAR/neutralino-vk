@@ -1,0 +1,48 @@
+#version 460
+
+// Causal depthwise short convolution (kernel_size = 4) for Inkling2Loop sconv.
+// Updates rolling ring state [dim, 3] in-place and writes residual-scaled output [dim].
+//   is_dynamic == 0: static conv1d [t-3, t-2, t-1, t], out = (conv + x) / sqrt(5)
+//   is_dynamic == 1: dynamic static_weight [t, t-1, t-2, t-3] + head dyn_w, out = (conv + x) / 3
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf { float x[]; };
+layout(std430, binding = 1) readonly buffer WeightBuf { float w[]; };     // [dim, 4]
+layout(std430, binding = 2) buffer StateBuf { float state[]; };            // [dim, 3] (t-3, t-2, t-1)
+layout(std430, binding = 3) writeonly buffer OutBuf { float y[]; };
+layout(std430, binding = 4) readonly buffer DynWBuf { float dyn_w[]; };    // [num_heads, 4]
+
+layout(push_constant) uniform PushConsts {
+    uint dim;
+    uint is_dynamic;
+    uint head_dim;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.dim) return;
+
+    uint sb = i * 3u;
+    uint wb = i * 4u;
+    float s0 = state[sb + 0u];
+    float s1 = state[sb + 1u];
+    float s2 = state[sb + 2u];
+    float cur = x[i];
+
+    if (pc.is_dynamic != 0u) {
+        uint db = (i / pc.head_dim) * 4u;
+        float conv = cur * (w[wb + 0u] + dyn_w[db + 0u])
+                   + s2  * (w[wb + 1u] + dyn_w[db + 1u])
+                   + s1  * (w[wb + 2u] + dyn_w[db + 2u])
+                   + s0  * (w[wb + 3u] + dyn_w[db + 3u]);
+        y[i] = (conv + cur) * (1.0 / 3.0);
+    } else {
+        float conv = s0 * w[wb + 0u] + s1 * w[wb + 1u] + s2 * w[wb + 2u] + cur * w[wb + 3u];
+        y[i] = (conv + cur) * inversesqrt(5.0);
+    }
+
+    state[sb + 0u] = s1;
+    state[sb + 1u] = s2;
+    state[sb + 2u] = cur;
+}

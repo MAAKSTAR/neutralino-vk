@@ -1,0 +1,76 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fast B<=4 FP16/FP32 GEMV (replaces 10x-slower WMMA fp16_gemm for router, sink, sconv_wproj).
+// Reads each weight row ONCE from DRAM and dots against T=1..4 token vectors in registers.
+// Dispatch: (div_ceil(rows, 4), 1, 1) — 1 wave32 per row, 4 waves/WG.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WBuf16 { uvec4 w16_4[]; };
+layout(std430, binding = 1) readonly buffer WBuf32 { float w32[]; };
+layout(std430, binding = 2) readonly buffer InBuf { vec4 x4[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float y[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint rows;
+    uint cols;
+    uint T;
+    uint is_fp32;
+    uint act_mode;
+} pc;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5u;
+    uint row = (gl_WorkGroupID.x << 2u) + wave;
+    if (row >= pc.rows) return;
+
+    uint c4 = pc.cols >> 2u;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+
+    if (pc.is_fp32 != 0u) {
+        uint rb = row * pc.cols;
+        for (uint j = lane; j < c4; j += 32u) {
+            uint cb = rb + (j << 2u);
+            vec4 w = vec4(w32[cb], w32[cb + 1u], w32[cb + 2u], w32[cb + 3u]);
+            a0 += dot(w, x4[j]);
+            if (pc.T > 1u) a1 += dot(w, x4[c4 + j]);
+            if (pc.T > 2u) a2 += dot(w, x4[2u * c4 + j]);
+            if (pc.T > 3u) a3 += dot(w, x4[3u * c4 + j]);
+        }
+    } else {
+        uint n8 = pc.cols >> 3u;
+        uint rb = row * n8;
+        for (uint j = lane; j < n8; j += 32u) {
+            uvec4 pk = w16_4[rb + j];
+            vec4 wa = vec4(unpackHalf2x16(pk.x), unpackHalf2x16(pk.y));
+            vec4 wb = vec4(unpackHalf2x16(pk.z), unpackHalf2x16(pk.w));
+            uint x0 = j << 1u;
+            a0 += dot(wa, x4[x0]) + dot(wb, x4[x0 + 1u]);
+            if (pc.T > 1u) { uint x1 = x0 + c4; a1 += dot(wa, x4[x1]) + dot(wb, x4[x1 + 1u]); }
+            if (pc.T > 2u) { uint x2 = x0 + 2u * c4; a2 += dot(wa, x4[x2]) + dot(wb, x4[x2 + 1u]); }
+            if (pc.T > 3u) { uint x3 = x0 + 3u * c4; a3 += dot(wa, x4[x3]) + dot(wb, x4[x3 + 1u]); }
+        }
+    }
+
+    float s0 = subgroupAdd(a0);
+    float s1 = (pc.T > 1u) ? subgroupAdd(a1) : 0.0;
+    float s2 = (pc.T > 2u) ? subgroupAdd(a2) : 0.0;
+    float s3 = (pc.T > 3u) ? subgroupAdd(a3) : 0.0;
+    if (lane == 0u) {
+        if (pc.act_mode == 3u) {
+            s0 = tanh(s0);
+            if (pc.T > 1u) s1 = tanh(s1);
+            if (pc.T > 2u) s2 = tanh(s2);
+            if (pc.T > 3u) s3 = tanh(s3);
+        }
+        y[0u * pc.rows + row] = s0;
+        if (pc.T > 1u) y[1u * pc.rows + row] = s1;
+        if (pc.T > 2u) y[2u * pc.rows + row] = s2;
+        if (pc.T > 3u) y[3u * pc.rows + row] = s3;
+    }
+}

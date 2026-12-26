@@ -1,0 +1,126 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Clean-room dual-KV GQA-3 causal sliding-window attention for EAGLE-3 v2 / DFlare draft head.
+// Attends jointly over self KV [self_start, self_len) and context KV [ctx_start, ctx_len).
+// All KV buffers are f16 ring buffers of size [ring_cap, num_kv_heads * head_dim].
+// Dispatch: (num_kv_heads, 1, 1) — 32 threads/split x 4 splits = 128 threads/WG, reusing K/V across 3 Q heads!
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { float q[]; };
+layout(std430, binding = 1) readonly buffer SelfK { float16_t sk[]; };
+layout(std430, binding = 2) readonly buffer SelfV { float16_t sv[]; };
+layout(std430, binding = 3) readonly buffer CtxK { float16_t ck[]; };
+layout(std430, binding = 4) readonly buffer CtxV { float16_t cv[]; };
+layout(std430, binding = 5) writeonly buffer OutBuf { float out_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint self_len;
+    uint ctx_len;
+    uint window_size;
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;     // 128
+    uint ring_cap;
+    float scale;
+} pc;
+
+const uint SPLITS = 4u;
+shared float s_m[3][SPLITS];
+shared float s_l[3][SPLITS];
+shared float s_acc[3][SPLITS][128];
+
+void main() {
+    uint kv_h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;      // 0..31 -> 4 dims/thread (d = lane + {0,32,64,96})
+    uint sp = tid >> 5u;        // 0..3
+    uint D = pc.head_dim;       // 128
+    uint kv_dim = pc.num_kv_heads * D;
+    uint qh0 = kv_h * 3u;
+
+    // Load 3 Q heads x 4 dims per thread into registers
+    float q0[3], q1[3], q2[3], q3[3];
+    for (uint g = 0u; g < 3u; ++g) {
+        uint qb = (qh0 + g) * D + lane;
+        q0[g] = q[qb +  0u];
+        q1[g] = q[qb + 32u];
+        q2[g] = q[qb + 64u];
+        q3[g] = q[qb + 96u];
+    }
+
+    float m[3] = float[3](-1e30, -1e30, -1e30);
+    float l[3] = float[3](0.0, 0.0, 0.0);
+    float a0[3] = float[3](0.0, 0.0, 0.0);
+    float a1[3] = float[3](0.0, 0.0, 0.0);
+    float a2[3] = float[3](0.0, 0.0, 0.0);
+    float a3[3] = float[3](0.0, 0.0, 0.0);
+
+    uint self_start = (pc.self_len > pc.window_size) ? (pc.self_len - pc.window_size) : 0u;
+    uint ctx_start  = (pc.ctx_len  > pc.window_size) ? (pc.ctx_len  - pc.window_size) : 0u;
+    uint self_cnt = pc.self_len - self_start;
+    uint ctx_cnt  = pc.ctx_len  - ctx_start;
+    uint total_cnt = self_cnt + ctx_cnt;
+
+    for (uint idx = sp; idx < total_cnt; idx += SPLITS) {
+        bool is_self = (idx < self_cnt);
+        uint t = is_self ? (self_start + idx) : (ctx_start + (idx - self_cnt));
+        uint slot = t % pc.ring_cap;
+        uint kb = slot * kv_dim + kv_h * D + lane;
+        float k0 = is_self ? float(sk[kb +  0u]) : float(ck[kb +  0u]);
+        float k1 = is_self ? float(sk[kb + 32u]) : float(ck[kb + 32u]);
+        float k2 = is_self ? float(sk[kb + 64u]) : float(ck[kb + 64u]);
+        float k3 = is_self ? float(sk[kb + 96u]) : float(ck[kb + 96u]);
+        float v0 = is_self ? float(sv[kb +  0u]) : float(cv[kb +  0u]);
+        float v1 = is_self ? float(sv[kb + 32u]) : float(cv[kb + 32u]);
+        float v2 = is_self ? float(sv[kb + 64u]) : float(cv[kb + 64u]);
+        float v3 = is_self ? float(sv[kb + 96u]) : float(cv[kb + 96u]);
+
+        for (uint g = 0u; g < 3u; ++g) {
+            float partial = fma(q0[g], k0, fma(q1[g], k1, fma(q2[g], k2, q3[g] * k3)));
+            float sc = subgroupAdd(partial) * pc.scale;
+            float nm = max(m[g], sc);
+            float alpha = exp(m[g] - nm);
+            float p = exp(sc - nm);
+            l[g] = l[g] * alpha + p;
+            a0[g] = fma(p, v0, a0[g] * alpha);
+            a1[g] = fma(p, v1, a1[g] * alpha);
+            a2[g] = fma(p, v2, a2[g] * alpha);
+            a3[g] = fma(p, v3, a3[g] * alpha);
+            m[g] = nm;
+        }
+    }
+
+    for (uint g = 0u; g < 3u; ++g) {
+        if (lane == 0u) {
+            s_m[g][sp] = m[g];
+            s_l[g][sp] = l[g];
+        }
+        s_acc[g][sp][lane +  0u] = a0[g];
+        s_acc[g][sp][lane + 32u] = a1[g];
+        s_acc[g][sp][lane + 64u] = a2[g];
+        s_acc[g][sp][lane + 96u] = a3[g];
+    }
+    barrier();
+
+    if (sp < 3u) {
+        uint g = sp;
+        float gm = max(max(s_m[g][0], s_m[g][1]), max(s_m[g][2], s_m[g][3]));
+        float w0 = exp(s_m[g][0] - gm);
+        float w1 = exp(s_m[g][1] - gm);
+        float w2 = exp(s_m[g][2] - gm);
+        float w3 = exp(s_m[g][3] - gm);
+        float gl = s_l[g][0] * w0 + s_l[g][1] * w1 + s_l[g][2] * w2 + s_l[g][3] * w3;
+        float inv_l = (gl > 0.0) ? (1.0 / gl) : 0.0;
+        uint ob = (qh0 + g) * D + lane;
+        for (uint off = 0u; off < 128u; off += 32u) {
+            uint d = lane + off;
+            float num = s_acc[g][0][d] * w0 + s_acc[g][1][d] * w1
+                      + s_acc[g][2][d] * w2 + s_acc[g][3][d] * w3;
+            out_buf[ob + off] = num * inv_l;
+        }
+    }
+}

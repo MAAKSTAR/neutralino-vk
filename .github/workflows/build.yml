@@ -1,0 +1,33 @@
+name: Build
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  linux-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ libvulkan-dev glslc
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Smoke tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Install check
+        run: |
+          cmake --install build --prefix "${RUNNER_TEMP}/install"
+          test -x "${RUNNER_TEMP}/install/bin/neutralino-vk"
+          test -f "${RUNNER_TEMP}/install/bin/spv/moe_vq_gemm_nowmma_r4.comp.spv"

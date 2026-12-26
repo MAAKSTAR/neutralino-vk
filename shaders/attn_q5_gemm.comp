@@ -1,0 +1,167 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+
+// Tuned RDNA3 WMMA (16x16x16 FP16 -> FP32) batched 5-bit g64 GEMM with FP16 X input!
+// Compiled twice:
+//   - attn_q5_gemm.comp.spv   (BM=128, BN=256, NW=8, WM_R=2, WM_N=8)
+//   - attn_q5_gemm_s.comp.spv (BM=64,  BN=64,  NW=8, WM_R=1, WM_N=2)
+
+#ifndef BM
+#define BM 128u
+#endif
+#ifndef BN
+#define BN 256u
+#endif
+#ifndef NW
+#define NW 8u
+#endif
+#ifndef WM_R
+#define WM_R 2u
+#endif
+#ifndef WM_N
+#define WM_N 8u
+#endif
+#ifndef WS
+#define WS 72u
+#endif
+
+layout(local_size_x = NW * 32u, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PayBuf { uvec2 pay2[]; };
+layout(std430, binding = 1) readonly buffer ScaleBuf { float16_t scales[]; };
+layout(std430, binding = 2) readonly buffer InBuf { uvec4 x8[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float y[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint rows;
+    uint cols;
+    uint T;
+    uint group_size; // 64
+} pc;
+
+const float LLOYD5[32] = float[32](
+    -3.276715, -2.709236, -2.337161, -2.048913, -1.807721, -1.596595, -1.406185, -1.230744,
+    -1.066455, -0.910632, -0.761291, -0.616906, -0.476260, -0.338342, -0.202285, -0.067310,
+     0.067310,  0.202285,  0.338342,  0.476260,  0.616906,  0.761291,  0.910632,  1.066455,
+     1.230744,  1.406185,  1.596595,  1.807721,  2.048913,  2.337161,  2.709236,  3.276715
+);
+
+shared uint s_pair5[1024];
+shared float16_t s_W[BM * WS];
+shared float16_t s_X[BN * WS];
+shared float s_C[256];
+
+void unpack8_sw(uint lo_w, uint hi_b, uint dst, float16_t sc) {
+    f16vec2 v;
+    v = unpackFloat2x16(s_pair5[( lo_w         & 0xFFu) | ((hi_b & 0x03u) << 8u)]) * sc; s_W[dst + 0u] = v.x; s_W[dst + 1u] = v.y;
+    v = unpackFloat2x16(s_pair5[((lo_w >>  8u) & 0xFFu) | ((hi_b & 0x0Cu) << 6u)]) * sc; s_W[dst + 2u] = v.x; s_W[dst + 3u] = v.y;
+    v = unpackFloat2x16(s_pair5[((lo_w >> 16u) & 0xFFu) | ((hi_b & 0x30u) << 4u)]) * sc; s_W[dst + 4u] = v.x; s_W[dst + 5u] = v.y;
+    v = unpackFloat2x16(s_pair5[((lo_w >> 24u) & 0xFFu) | ((hi_b & 0xC0u) << 2u)]) * sc; s_W[dst + 6u] = v.x; s_W[dst + 7u] = v.y;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wave = tid >> 5u;
+    const uint NT = NW * 32u;
+    uint r0 = gl_WorkGroupID.x * BM;
+    uint t0 = gl_WorkGroupID.y * BN;
+    uint tm = min(BN, pc.T - t0);
+
+    for (uint i = tid; i < 1024u; i += NT) {
+        uint lo0 = i & 15u, lo1 = (i >> 4u) & 15u, hi0 = (i >> 8u) & 1u, hi1 = (i >> 9u) & 1u;
+        s_pair5[i] = packHalf2x16(vec2(LLOYD5[lo0 | (hi0 << 4u)], LLOYD5[lo1 | (hi1 << 4u)]));
+    }
+    barrier();
+
+    const uint WN_WAVES = BN / (WM_N * 16u);
+    uint wr0 = (wave / WN_WAVES) * (WM_R * 16u);
+    uint wn0 = (wave % WN_WAVES) * (WM_N * 16u);
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C[WM_R][WM_N];
+    for (uint m = 0u; m < WM_R; ++m)
+        for (uint n = 0u; n < WM_N; ++n)
+            C[m][n] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint n_ct = pc.cols >> 6u;
+    uint c8 = pc.cols >> 3u;
+
+    for (uint ct = 0u; ct < n_ct; ++ct) {
+        for (uint i = tid; i < BM * 2u; i += NT) {
+            uint row_l = i >> 1u;
+            uint half_c = i & 1u;
+            uint gr = r0 + row_l;
+            uint dst = row_l * WS + half_c * 32u;
+            if (gr < pc.rows) {
+                uint rt = gr >> 5u;
+                uint rl = gr & 31u;
+                uint sb = rt * n_ct * 160u + ct * 160u;
+                uvec2 hi = pay2[sb + 128u + rl];
+                uint hi_w = (half_c == 0u) ? hi.x : hi.y;
+                uint lb = sb + half_c * 64u + rl * 2u;
+                uvec2 lo_a = pay2[lb + 0u], lo_b = pay2[lb + 1u];
+                float16_t sc = scales[rt * n_ct * 32u + ct * 32u + rl];
+                unpack8_sw(lo_a.x,  hi_w        & 0xFFu, dst +  0u, sc);
+                unpack8_sw(lo_a.y, (hi_w >>  8u) & 0xFFu, dst +  8u, sc);
+                unpack8_sw(lo_b.x, (hi_w >> 16u) & 0xFFu, dst + 16u, sc);
+                unpack8_sw(lo_b.y, (hi_w >> 24u) & 0xFFu, dst + 24u, sc);
+            } else {
+                for (uint j = 0u; j < 32u; ++j) s_W[dst + j] = float16_t(0.0);
+            }
+        }
+
+        uint cb8 = ct << 3u;
+        for (uint i = tid; i < BN * 8u; i += NT) {
+            uint tt = i >> 3u;
+            uint j8 = i & 7u;
+            uint dst = tt * WS + (j8 << 3u);
+            if (tt < tm) {
+                uvec4 pk = x8[(t0 + tt) * c8 + cb8 + j8];
+                f16vec2 a0 = unpackFloat2x16(pk.x), a1 = unpackFloat2x16(pk.y);
+                f16vec2 a2 = unpackFloat2x16(pk.z), a3 = unpackFloat2x16(pk.w);
+                s_X[dst + 0u] = a0.x; s_X[dst + 1u] = a0.y; s_X[dst + 2u] = a1.x; s_X[dst + 3u] = a1.y;
+                s_X[dst + 4u] = a2.x; s_X[dst + 5u] = a2.y; s_X[dst + 6u] = a3.x; s_X[dst + 7u] = a3.y;
+            } else {
+                for (uint q = 0u; q < 8u; ++q) s_X[dst + q] = float16_t(0.0);
+            }
+        }
+        barrier();
+
+        for (uint kk = 0u; kk < 64u; kk += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A[WM_R];
+            for (uint m = 0u; m < WM_R; ++m)
+                coopMatLoad(A[m], s_W, (wr0 + m * 16u) * WS + kk, WS, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint n = 0u; n < WM_N; ++n) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+                coopMatLoad(B, s_X, (wn0 + n * 16u) * WS + kk, WS, gl_CooperativeMatrixLayoutColumnMajor);
+                for (uint m = 0u; m < WM_R; ++m)
+                    C[m][n] = coopMatMulAdd(A[m], B, C[m][n]);
+            }
+        }
+        barrier();
+    }
+
+    uint lane = tid & 31u;
+    for (uint m = 0u; m < WM_R; ++m) {
+        for (uint n = 0u; n < WM_N; ++n) {
+            for (uint w = 0u; w < NW; ++w) {
+                if (wave == w)
+                    coopMatStore(C[m][n], s_C, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                barrier();
+                if (wave == w) {
+                    uint tr_base = wn0 + n * 16u;
+                    uint rr_base = wr0 + m * 16u;
+                    for (uint i = lane; i < 256u; i += 32u) {
+                        uint tt = tr_base + (i >> 4u);
+                        uint rr = rr_base + (i & 15u);
+                        if (tt < tm && r0 + rr < pc.rows)
+                            y[(t0 + tt) * pc.rows + r0 + rr] = s_C[i];
+                    }
+                }
+                barrier();
+            }
+        }
+    }
+}

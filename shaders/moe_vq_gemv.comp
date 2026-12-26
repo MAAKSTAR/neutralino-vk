@@ -1,0 +1,265 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Optimized fused zero-dequantization MoE VQ GEMV for AMD RDNA3 (Radeon 760M wave32).
+// - Preserves host dispatch contract: gl_WorkGroupID.x * 4 rows/WG, identical bindings & push consts.
+// - local_size_x = 96 (3 exact wave32s, 16 subgroups/SIMD at 64 VGPRs & 5 KB LDS).
+// - For cols=2304 (n_pairs=288): 288 / 96 = 3 exact iterations, zero tail waste.
+// - Each thread computes ALL 4 contiguous rows per (ct, pair), loading x[xb..xb+7] ONCE (4x fewer x loads).
+// - Branchless uint32 byte-rotation (v_alignbit_b32), cndmask sign-negate + fma, batched LDS reads.
+
+layout(local_size_x = 96, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PayBuf { uint pay[]; };
+layout(std430, binding = 1) readonly buffer ScaleBuf { float16_t scales[]; };
+layout(std430, binding = 2) readonly buffer LutBuf { uint lut_i8_packed[]; };
+layout(std430, binding = 3) readonly buffer InBuf { float x[]; };
+layout(std430, binding = 4) writeonly buffer OutBuf { float y[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint pay_word_offset;
+    uint scale_offset;
+    uint rows;
+    uint cols;
+    uint bits; // 4, 5, 6, 7, or 8 bits per 4-element vector
+} pc;
+
+shared uint s_lut[1024];
+shared float s_red[4][3];
+
+uint hash16_wellons(uint s) {
+    s &= 0xFFFFu;
+    s ^= (s >> 8);
+    s = (s * 0x88B5u) & 0xFFFFu;
+    s ^= (s >> 7);
+    s = (s * 0xDB2Du) & 0xFFFFu;
+    s ^= (s >> 9);
+    return s;
+}
+
+float unpack_dot4(uint packed4, uint h, float x0, float x1, float x2, float x3) {
+    uint rsh = (h >> 11) & 24u; // roll * 8 in {0, 8, 16, 24}
+    uint p = (packed4 >> rsh) | (packed4 << ((32u - rsh) & 31u));
+    float v0 = float(bitfieldExtract(int(p), 0, 8));
+    float v1 = float(bitfieldExtract(int(p), 8, 8));
+    float v2 = float(bitfieldExtract(int(p), 16, 8));
+    float v3 = float(bitfieldExtract(int(p), 24, 8));
+    v0 = ((h & 0x400u)  != 0u) ? -v0 : v0;
+    v1 = ((h & 0x800u)  != 0u) ? -v1 : v1;
+    v2 = ((h & 0x1000u) != 0u) ? -v2 : v2;
+    v3 = ((h & 0x2000u) != 0u) ? -v3 : v3;
+    return fma(v0, x0, fma(v1, x1, fma(v2, x2, v3 * x3)));
+}
+
+// ws = [prev_last32, w0, w1, ...]; bit_pos(t) = (ct*64 + t + 1)*R - 16
+uint load_w_r(uint sb_base, uint sb_words, uint rl, uint bits, uint wsi, bool has_prev) {
+    uint psb = sb_base - sb_words;
+    if (bits == 6u) {
+        if (wsi == 0u) return has_prev ? pay[psb + 64u + rl] : 0u;
+        if (wsi <= 2u) return pay[sb_base + rl * 2u + (wsi - 1u)];
+        if (wsi == 3u) return pay[sb_base + 64u + rl];
+        return 0u;
+    } else if (bits == 5u) {
+        if (wsi == 0u) {
+            if (!has_prev) return 0u;
+            uint pw1 = pay[psb + rl * 2u + 1u];
+            uint p16w = pay[psb + 64u + (rl >> 1)];
+            uint p16 = ((rl & 1u) == 0u) ? (p16w & 0xFFFFu) : (p16w >> 16);
+            return (pw1 << 16) | p16;
+        }
+        if (wsi <= 2u) return pay[sb_base + rl * 2u + (wsi - 1u)];
+        if (wsi == 3u) {
+            uint p16w = pay[sb_base + 64u + (rl >> 1)];
+            uint p16 = ((rl & 1u) == 0u) ? (p16w & 0xFFFFu) : (p16w >> 16);
+            return p16 << 16;
+        }
+        return 0u;
+    } else { // 7u
+        if (wsi == 0u) {
+            if (!has_prev) return 0u;
+            uint pw2 = pay[psb + 64u + rl];
+            uint p16w = pay[psb + 96u + (rl >> 1)];
+            uint p16 = ((rl & 1u) == 0u) ? (p16w & 0xFFFFu) : (p16w >> 16);
+            return (pw2 << 16) | p16;
+        }
+        if (wsi <= 2u) return pay[sb_base + rl * 2u + (wsi - 1u)];
+        if (wsi == 3u) return pay[sb_base + 64u + rl];
+        if (wsi == 4u) {
+            uint p16w = pay[sb_base + 96u + (rl >> 1)];
+            uint p16 = ((rl & 1u) == 0u) ? (p16w & 0xFFFFu) : (p16w >> 16);
+            return p16 << 16;
+        }
+        return 0u;
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5;
+    uint row_base = gl_WorkGroupID.x * 4u;
+
+    for (uint i = tid; i < 1024u; i += 96u) {
+        s_lut[i] = lut_i8_packed[i];
+    }
+    barrier();
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    if (row_base < pc.rows) {
+        uint bits = pc.bits;
+        uint rt = row_base >> 5;
+        uint rl0 = row_base & 31u; // multiple of 4: rl0..rl0+3 always stay in same 32-row tile
+        uint n_ct = pc.cols >> 6;
+        uint n_pairs = n_ct << 3;
+        uint sb_words = 16u * bits;
+        uint rt_word_base = pc.pay_word_offset + rt * n_ct * sb_words;
+
+        if (bits == 4u) {
+            for (uint pidx = tid; pidx < n_pairs; pidx += 96u) {
+                uint ct = pidx >> 3;
+                uint pair = pidx & 7u;
+                uint sb_base = rt_word_base + ct * 64u;
+                bool has_prev = (ct > 0u);
+                uint xb = (ct << 6) + (pair << 3);
+                uint bp = 20u + (pair << 3);
+                uint wsi = bp >> 5;
+                uint bi = bp & 31u;
+                bool a_is_prev = (wsi == 0u);
+                bool b_oob = (wsi >= 2u);
+                int off_a = a_is_prev ? -63 : int(wsi - 1u);
+                int off_b = int(wsi);
+
+                int lb0 = int(sb_base + rl0 * 2u);
+                uint a0 = (a_is_prev && !has_prev) ? 0u : pay[lb0 + 0 + off_a];
+                uint a1 = (a_is_prev && !has_prev) ? 0u : pay[lb0 + 2 + off_a];
+                uint a2 = (a_is_prev && !has_prev) ? 0u : pay[lb0 + 4 + off_a];
+                uint a3 = (a_is_prev && !has_prev) ? 0u : pay[lb0 + 6 + off_a];
+                uint b0 = b_oob ? 0u : pay[lb0 + 0 + off_b];
+                uint b1 = b_oob ? 0u : pay[lb0 + 2 + off_b];
+                uint b2 = b_oob ? 0u : pay[lb0 + 4 + off_b];
+                uint b3 = b_oob ? 0u : pay[lb0 + 6 + off_b];
+
+                float x0 = x[xb + 0u], x1 = x[xb + 1u], x2 = x[xb + 2u], x3 = x[xb + 3u];
+                float x4 = x[xb + 4u], x5 = x[xb + 5u], x6 = x[xb + 6u], x7 = x[xb + 7u];
+
+                uint xw0 = (a0 << bi) | (b0 >> (32u - bi));
+                uint xw1 = (a1 << bi) | (b1 >> (32u - bi));
+                uint xw2 = (a2 << bi) | (b2 >> (32u - bi));
+                uint xw3 = (a3 << bi) | (b3 >> (32u - bi));
+
+                uint h0a = hash16_wellons(xw0 >> 16), h0b = hash16_wellons(xw0 >> 12);
+                uint h1a = hash16_wellons(xw1 >> 16), h1b = hash16_wellons(xw1 >> 12);
+                uint h2a = hash16_wellons(xw2 >> 16), h2b = hash16_wellons(xw2 >> 12);
+                uint h3a = hash16_wellons(xw3 >> 16), h3b = hash16_wellons(xw3 >> 12);
+
+                uint l0a = s_lut[h0a & 0x3FFu], l0b = s_lut[h0b & 0x3FFu];
+                uint l1a = s_lut[h1a & 0x3FFu], l1b = s_lut[h1b & 0x3FFu];
+                uint l2a = s_lut[h2a & 0x3FFu], l2b = s_lut[h2b & 0x3FFu];
+                uint l3a = s_lut[h3a & 0x3FFu], l3b = s_lut[h3b & 0x3FFu];
+
+                acc0 += unpack_dot4(l0a, h0a, x0, x1, x2, x3) + unpack_dot4(l0b, h0b, x4, x5, x6, x7);
+                acc1 += unpack_dot4(l1a, h1a, x0, x1, x2, x3) + unpack_dot4(l1b, h1b, x4, x5, x6, x7);
+                acc2 += unpack_dot4(l2a, h2a, x0, x1, x2, x3) + unpack_dot4(l2b, h2b, x4, x5, x6, x7);
+                acc3 += unpack_dot4(l3a, h3a, x0, x1, x2, x3) + unpack_dot4(l3b, h3b, x4, x5, x6, x7);
+            }
+        } else if (bits == 8u) {
+            for (uint pidx = tid; pidx < n_pairs; pidx += 96u) {
+                uint ct = pidx >> 3;
+                uint pair = pidx & 7u;
+                uint sb_base = rt_word_base + ct * 128u;
+                bool has_prev = (ct > 0u);
+                uint xb = (ct << 6) + (pair << 3);
+                uint bp = 24u + (pair << 4);
+                uint wsi = bp >> 5;
+                uint bi = bp & 31u;
+                bool a_is_prev = (wsi == 0u);
+                bool b_oob = (wsi >= 4u);
+                int off_a = a_is_prev ? -125 : int(wsi - 1u);
+                int off_b = int(wsi);
+
+                int lb0 = int(sb_base + rl0 * 4u);
+                uint a0 = (a_is_prev && !has_prev) ? 0u : pay[lb0 + 0  + off_a];
+                uint a1 = (a_is_prev && !has_prev) ? 0u : pay[lb0 + 4  + off_a];
+                uint a2 = (a_is_prev && !has_prev) ? 0u : pay[lb0 + 8  + off_a];
+                uint a3 = (a_is_prev && !has_prev) ? 0u : pay[lb0 + 12 + off_a];
+                uint b0 = b_oob ? 0u : pay[lb0 + 0  + off_b];
+                uint b1 = b_oob ? 0u : pay[lb0 + 4  + off_b];
+                uint b2 = b_oob ? 0u : pay[lb0 + 8  + off_b];
+                uint b3 = b_oob ? 0u : pay[lb0 + 12 + off_b];
+
+                float x0 = x[xb + 0u], x1 = x[xb + 1u], x2 = x[xb + 2u], x3 = x[xb + 3u];
+                float x4 = x[xb + 4u], x5 = x[xb + 5u], x6 = x[xb + 6u], x7 = x[xb + 7u];
+
+                uint xw0 = (a0 << bi) | (b0 >> (32u - bi));
+                uint xw1 = (a1 << bi) | (b1 >> (32u - bi));
+                uint xw2 = (a2 << bi) | (b2 >> (32u - bi));
+                uint xw3 = (a3 << bi) | (b3 >> (32u - bi));
+
+                uint h0a = hash16_wellons(xw0 >> 16), h0b = hash16_wellons(xw0 >> 8);
+                uint h1a = hash16_wellons(xw1 >> 16), h1b = hash16_wellons(xw1 >> 8);
+                uint h2a = hash16_wellons(xw2 >> 16), h2b = hash16_wellons(xw2 >> 8);
+                uint h3a = hash16_wellons(xw3 >> 16), h3b = hash16_wellons(xw3 >> 8);
+
+                uint l0a = s_lut[h0a & 0x3FFu], l0b = s_lut[h0b & 0x3FFu];
+                uint l1a = s_lut[h1a & 0x3FFu], l1b = s_lut[h1b & 0x3FFu];
+                uint l2a = s_lut[h2a & 0x3FFu], l2b = s_lut[h2b & 0x3FFu];
+                uint l3a = s_lut[h3a & 0x3FFu], l3b = s_lut[h3b & 0x3FFu];
+
+                acc0 += unpack_dot4(l0a, h0a, x0, x1, x2, x3) + unpack_dot4(l0b, h0b, x4, x5, x6, x7);
+                acc1 += unpack_dot4(l1a, h1a, x0, x1, x2, x3) + unpack_dot4(l1b, h1b, x4, x5, x6, x7);
+                acc2 += unpack_dot4(l2a, h2a, x0, x1, x2, x3) + unpack_dot4(l2b, h2b, x4, x5, x6, x7);
+                acc3 += unpack_dot4(l3a, h3a, x0, x1, x2, x3) + unpack_dot4(l3b, h3b, x4, x5, x6, x7);
+            }
+        } else {
+            uint start_bp = (bits == 5u) ? 21u : (bits == 6u) ? 22u : 23u;
+            uint s1_sh = 16u - bits;
+            for (uint pidx = tid; pidx < n_pairs; pidx += 96u) {
+                uint ct = pidx >> 3;
+                uint pair = pidx & 7u;
+                uint sb_base = rt_word_base + ct * sb_words;
+                bool has_prev = (ct > 0u);
+                uint bit_pos = start_bp + pair * (bits << 1);
+                uint wsi = bit_pos >> 5;
+                uint bi = bit_pos & 31u;
+                uint xb = (ct << 6) + (pair << 3);
+                float x0 = x[xb + 0u], x1 = x[xb + 1u], x2 = x[xb + 2u], x3 = x[xb + 3u];
+                float x4 = x[xb + 4u], x5 = x[xb + 5u], x6 = x[xb + 6u], x7 = x[xb + 7u];
+
+                for (uint r = 0u; r < 4u; ++r) {
+                    uint a = load_w_r(sb_base, sb_words, rl0 + r, bits, wsi, has_prev);
+                    uint b = (bi == 0u) ? 0u : load_w_r(sb_base, sb_words, rl0 + r, bits, wsi + 1u, has_prev);
+                    uint xw = (bi == 0u) ? a : ((a << bi) | (b >> (32u - bi)));
+                    uint ha = hash16_wellons(xw >> 16);
+                    uint hb = hash16_wellons(xw >> s1_sh);
+                    float d = unpack_dot4(s_lut[ha & 0x3FFu], ha, x0, x1, x2, x3)
+                            + unpack_dot4(s_lut[hb & 0x3FFu], hb, x4, x5, x6, x7);
+                    if (r == 0u) acc0 += d;
+                    else if (r == 1u) acc1 += d;
+                    else if (r == 2u) acc2 += d;
+                    else acc3 += d;
+                }
+            }
+        }
+    }
+
+    float s0 = subgroupAdd(acc0);
+    float s1 = subgroupAdd(acc1);
+    float s2 = subgroupAdd(acc2);
+    float s3 = subgroupAdd(acc3);
+    if (subgroupElect()) {
+        s_red[0][wave_id] = s0;
+        s_red[1][wave_id] = s1;
+        s_red[2][wave_id] = s2;
+        s_red[3][wave_id] = s3;
+    }
+    barrier();
+
+    if (tid < 4u) {
+        uint row = row_base + tid;
+        if (row < pc.rows) {
+            float sum = s_red[tid][0] + s_red[tid][1] + s_red[tid][2];
+            y[row] = sum * float(scales[pc.scale_offset + row]) * (1.0 / 32.0);
+        }
+    }
+}

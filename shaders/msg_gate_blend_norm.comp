@@ -1,0 +1,53 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused MessageGate blend + layer RMSNorm:
+//   blended = (1 - fg) * x + mg * msg
+//   out     = rmsnorm(blended, eps) * gamma
+// Eliminates vec_ops(blend) + barrier + rmsnorm across ALL 24x4 = 96 gated passes/token!
+// Dispatch: (1, 1, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer XBuf { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer FgBuf { vec4 fg4[]; };
+layout(std430, binding = 2) readonly buffer MgBuf { vec4 mg4[]; };
+layout(std430, binding = 3) readonly buffer MsgBuf { vec4 msg4[]; };
+layout(std430, binding = 4) readonly buffer GammaBuf { vec4 gamma4[]; };
+layout(std430, binding = 5) writeonly buffer OutBuf { vec4 out4[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint hidden; // 2304 (multiple of 4)
+    float eps;
+} pc;
+
+shared float s_w[8];
+shared float s_ir;
+shared vec4 s_b4[576]; // 2304 floats = 9 KB LDS
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+    uint h4 = pc.hidden >> 2;
+    float inv_h = 1.0 / float(pc.hidden);
+
+    float sq = 0.0;
+    for (uint i = tid; i < h4; i += 256u) {
+        vec4 v = (vec4(1.0) - fg4[i]) * x4[i] + mg4[i] * msg4[i];
+        s_b4[i] = v;
+        sq += dot(v, v);
+    }
+    float ws = subgroupAdd(sq);
+    if (lane == 0u) s_w[wave] = ws;
+    barrier();
+    if (wave == 0u) {
+        float tot = subgroupAdd((lane < 8u) ? s_w[lane] : 0.0);
+        if (lane == 0u) s_ir = inversesqrt(tot * inv_h + pc.eps);
+    }
+    barrier();
+    float ir = s_ir;
+    for (uint i = tid; i < h4; i += 256u) {
+        out4[i] = (s_b4[i] * ir) * gamma4[i];
+    }
+}

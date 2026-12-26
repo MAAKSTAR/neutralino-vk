@@ -1,0 +1,88 @@
+#version 460
+// Clean-room draft input combination & recurrence gate shader.
+// Modes:
+//   0 = rmsnorm(gate_tgt * h_prev + gate_rec * tok_emb, rec_norm) + step_bias
+//   1 = tok_emb + step_bias
+//   2 = rmsnorm(gate_tgt * h_prev + tok_emb, rec_norm) + step_bias
+//   3 = tok_emb + gate_tgt * h_prev + step_bias
+//   4 = rmsnorm(gate_tgt * rmsnorm(h_prev, in_df) + gate_rec * tok_emb, rec_norm) + step_bias
+//   5 = rmsnorm(gate_tgt * rmsnorm(h_prev, in_df) + tok_emb, rec_norm) + step_bias
+// Dispatch: (1, 1, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer HPrev { float hp[]; };
+layout(std430, binding = 1) readonly buffer Emb { float emb[]; };
+layout(std430, binding = 2) readonly buffer GateTgt { float gt[]; };
+layout(std430, binding = 3) readonly buffer GateRec { float gr[]; };
+layout(std430, binding = 4) readonly buffer RecNorm { float rn[]; };
+layout(std430, binding = 5) readonly buffer StepBias { float sb[]; };
+layout(std430, binding = 6) readonly buffer InDfNorm { float idf[]; };
+layout(std430, binding = 7) buffer OutBuf { float dst[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden;
+    uint mode;
+    uint use_sb;
+    float eps;
+} pc;
+
+shared float s_red[256];
+shared float s_inv;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint H = pc.hidden;
+
+    float hp_inv = 1.0;
+    if (pc.mode == 4u || pc.mode == 5u) {
+        float ss = 0.0;
+        for (uint c = tid; c < H; c += 256u) {
+            float v = hp[c];
+            ss = fma(v, v, ss);
+        }
+        s_red[tid] = ss;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        if (tid == 0u) s_inv = inversesqrt(s_red[0] / float(H) + pc.eps);
+        barrier();
+        hp_inv = s_inv;
+    }
+
+    if (pc.mode == 1u || pc.mode == 3u) {
+        for (uint c = tid; c < H; c += 256u) {
+            float v = emb[c];
+            if (pc.mode == 3u) v += gt[c] * hp[c];
+            if (pc.use_sb != 0u) v += sb[c];
+            dst[c] = v;
+        }
+        return;
+    }
+
+    float ss = 0.0;
+    for (uint c = tid; c < H; c += 256u) {
+        float hv = (pc.mode >= 4u) ? (hp[c] * hp_inv * idf[c]) : hp[c];
+        float g_e = (pc.mode == 2u || pc.mode == 5u) ? emb[c] : (gr[c] * emb[c]);
+        float v = gt[c] * hv + g_e;
+        dst[c] = v;
+        ss = fma(v, v, ss);
+    }
+    s_red[tid] = ss;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        barrier();
+    }
+    if (tid == 0u) s_inv = inversesqrt(s_red[0] / float(H) + pc.eps);
+    barrier();
+
+    float inv = s_inv;
+    for (uint c = tid; c < H; c += 256u) {
+        float v = dst[c] * inv * rn[c];
+        if (pc.use_sb != 0u) v += sb[c];
+        dst[c] = v;
+    }
+}

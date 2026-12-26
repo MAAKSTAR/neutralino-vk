@@ -1,0 +1,93 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Single-WG GPU argmax + exact top-1 softmax probability & margin over sub_logits[0..n-1].
+// Writes out_res[0] = best_idx, [1] = z1, [2] = p1 = exp(z1-lse), [3] = z1 - z2.
+// Dispatch: (1, 1, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer LogitsBuf { float logits[]; };
+layout(std430, binding = 1) writeonly buffer OutBuf { uint out_res[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint n;
+} pc;
+
+shared float s_wv1[8];
+shared uint  s_wi1[8];
+shared float s_wv2[8];
+shared float s_wsum[8];
+shared float s_max;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+
+    float b1 = -1e30;
+    float b2 = -1e30;
+    uint bi1 = 0u;
+    for (uint i = tid; i < pc.n; i += 256u) {
+        float v = logits[i];
+        if (isnan(v) || isinf(v)) continue;
+        if (v > b1) {
+            b2 = b1;
+            b1 = v;
+            bi1 = i;
+        } else if (v > b2) {
+            b2 = v;
+        }
+    }
+
+    float wm1 = subgroupMax(b1);
+    uint wi1 = subgroupMin((b1 == wm1) ? bi1 : 0xFFFFFFFFu);
+    float cand2 = (bi1 == wi1 && b1 == wm1) ? b2 : b1;
+    float wm2 = subgroupMax(cand2);
+    if (lane == 0u) {
+        s_wv1[wave] = wm1;
+        s_wi1[wave] = wi1;
+        s_wv2[wave] = wm2;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float g1 = s_wv1[0];
+        uint gi1 = s_wi1[0];
+        for (uint w = 1u; w < 8u; ++w) {
+            if (s_wv1[w] > g1 || (s_wv1[w] == g1 && s_wi1[w] < gi1)) {
+                g1 = s_wv1[w];
+                gi1 = s_wi1[w];
+            }
+        }
+        float g2 = -1e30;
+        for (uint w = 0u; w < 8u; ++w) {
+            float v = (s_wi1[w] == gi1) ? s_wv2[w] : s_wv1[w];
+            if (v > g2) g2 = v;
+        }
+        s_max = g1;
+        out_res[0] = gi1;
+        out_res[1] = floatBitsToUint(g1);
+        out_res[3] = floatBitsToUint(g1 - g2);
+    }
+    barrier();
+
+    float m = s_max;
+    float psum = 0.0;
+    for (uint i = tid; i < pc.n; i += 256u) {
+        float v = logits[i];
+        if (isnan(v) || isinf(v)) continue;
+        float d = v - m;
+        if (d > -30.0) psum += exp(d);
+    }
+    float ws = subgroupAdd(psum);
+    if (lane == 0u) s_wsum[wave] = ws;
+    barrier();
+
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint w = 0u; w < 8u; ++w) tot += s_wsum[w];
+        float p1 = (tot > 0.0) ? (1.0 / tot) : 0.0;
+        out_res[2] = floatBitsToUint(p1);
+    }
+}

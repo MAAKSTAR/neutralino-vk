@@ -1,0 +1,250 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Portable non-WMMA fallback for GQA-3 Flash-Attention reading Q8_0 (g32) ring KV cache.
+// Matches batch_attn_swa_q8.comp bindings, push constants, and dispatch: (num_kv_heads, div_ceil(T, 16), 1).
+// Zero cooperative matrix dependency -> works cleanly on Intel Arc, Intel iGPU, RDNA2, and older Vulkan 1.3 GPUs.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer KQBuf { uint k_q[]; };
+layout(std430, binding = 2) readonly buffer KScBuf { float16_t k_sc[]; };
+layout(std430, binding = 3) readonly buffer VQBuf { uint v_q[]; };
+layout(std430, binding = 4) readonly buffer VScBuf { float16_t v_sc[]; };
+layout(std430, binding = 5) readonly buffer SinkBuf { float sink[]; };
+layout(std430, binding = 6) readonly buffer RelProjBuf { vec4 rproj4[]; };
+layout(std430, binding = 7) readonly buffer RelFeatBuf { vec4 rfeat4[]; };
+layout(std430, binding = 8) writeonly buffer OutBuf { vec4 out4[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint start_pos;
+    uint is_local;
+    uint window_size;
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;     // 128
+    uint d_rel;        // 16
+    uint rel_extent;   // 1024
+    float attn_scale;
+    uint T;
+    uint ring_cap;
+} pc;
+
+const float LOG2E = 1.4426950408889634;
+const uint KS = 136u;
+
+shared float16_t s_Q[3][16u * KS];
+shared float16_t s_K[16u * KS];
+shared float16_t s_V[16u * KS];
+shared float     s_S[3][256];
+shared float16_t s_P[3][16u * 16u];
+shared float     s_m[3][16];
+shared float     s_l[3][16];
+shared float     s_al[3][16];
+
+vec4 unpack_q8(uint pk, float sc) {
+    return vec4(
+        float(bitfieldExtract(int(pk),  0, 8)),
+        float(bitfieldExtract(int(pk),  8, 8)),
+        float(bitfieldExtract(int(pk), 16, 8)),
+        float(bitfieldExtract(int(pk), 24, 8))
+    ) * sc;
+}
+
+void main() {
+    uint kv_h = gl_WorkGroupID.x;
+    uint qblk = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    if (kv_h >= pc.num_kv_heads) return;
+
+    uint t0 = qblk * 16u;
+    uint nq = pc.num_q_heads;
+    uint h0 = kv_h * 3u;
+    uint hd4 = pc.head_dim >> 2u; // 32
+    uint grp = lane >> 3u;
+    uint q_stride = pc.num_kv_heads * hd4;
+    uint sc_stride = pc.num_kv_heads * 4u;
+    uint q_off = kv_h * hd4 + lane;
+    uint sc_off = kv_h * 4u + grp;
+    float sc2 = pc.attn_scale * LOG2E;
+
+    for (uint g = 0u; g < 3u; ++g) {
+        uint h = h0 + g;
+        for (uint q = wave; q < 16u; q += 4u) {
+            uint tok = t0 + q;
+            uint dst = q * KS + lane * 4u;
+            if (tok < pc.T) {
+                vec4 qv = q4[(tok * nq + h) * hd4 + lane] * sc2;
+                s_Q[g][dst + 0u] = float16_t(qv.x); s_Q[g][dst + 1u] = float16_t(qv.y);
+                s_Q[g][dst + 2u] = float16_t(qv.z); s_Q[g][dst + 3u] = float16_t(qv.w);
+            } else {
+                s_Q[g][dst + 0u] = float16_t(0.0); s_Q[g][dst + 1u] = float16_t(0.0);
+                s_Q[g][dst + 2u] = float16_t(0.0); s_Q[g][dst + 3u] = float16_t(0.0);
+            }
+        }
+    }
+    if (tid < 48u) {
+        uint g = tid >> 4u;
+        uint qi = tid & 15u;
+        uint tok = t0 + qi;
+        s_m[g][qi] = (tok < pc.T) ? (sink[tok * nq + h0 + g] * LOG2E) : -1e30;
+        s_l[g][qi] = 1.0;
+    }
+
+    // Output accumulators: 128 threads = 16 queries (qi = tid & 15) x 8 d-blocks (db = tid >> 4, 16 dims each)
+    uint o_qi = tid & 15u;
+    uint o_db = tid >> 4u;
+    uint o_d0 = o_db * 16u;
+    float acc[3][16];
+    for (uint g = 0u; g < 3u; ++g)
+        for (uint d = 0u; d < 16u; ++d)
+            acc[g][d] = 0.0;
+
+    uint pos0 = pc.start_pos + t0;
+    uint max_valid_t = min(t0 + 15u, pc.T - 1u);
+    uint seq_len_max = pc.start_pos + max_valid_t + 1u;
+    uint win = (pc.is_local != 0u) ? pc.window_size : seq_len_max;
+    uint min_start_t = ((pos0 + 1u) > win) ? ((pos0 + 1u) - win) : 0u;
+    uint k_start = min_start_t & ~15u;
+
+    for (uint kt0 = k_start; kt0 < seq_len_max; kt0 += 16u) {
+        for (uint k = wave; k < 16u; k += 4u) {
+            uint kt = kt0 + k;
+            uint dst = k * KS + lane * 4u;
+            if (kt < seq_len_max) {
+                uint si = kt & (pc.ring_cap - 1u);
+                vec4 kv = unpack_q8(k_q[si * q_stride + q_off], float(k_sc[si * sc_stride + sc_off]));
+                vec4 vv = unpack_q8(v_q[si * q_stride + q_off], float(v_sc[si * sc_stride + sc_off]));
+                s_K[dst + 0u] = float16_t(kv.x); s_K[dst + 1u] = float16_t(kv.y);
+                s_K[dst + 2u] = float16_t(kv.z); s_K[dst + 3u] = float16_t(kv.w);
+                s_V[dst + 0u] = float16_t(vv.x); s_V[dst + 1u] = float16_t(vv.y);
+                s_V[dst + 2u] = float16_t(vv.z); s_V[dst + 3u] = float16_t(vv.w);
+            } else {
+                s_K[dst + 0u] = float16_t(0.0); s_K[dst + 1u] = float16_t(0.0);
+                s_K[dst + 2u] = float16_t(0.0); s_K[dst + 3u] = float16_t(0.0);
+                s_V[dst + 0u] = float16_t(0.0); s_V[dst + 1u] = float16_t(0.0);
+                s_V[dst + 2u] = float16_t(0.0); s_V[dst + 3u] = float16_t(0.0);
+            }
+        }
+        barrier();
+
+        // Compute S[g][qi][k] for all 3 Q heads in parallel across 128 threads (256 elems / 128 = 2 per thread)
+        for (uint idx = tid; idx < 256u; idx += 128u) {
+            uint qi = idx >> 4u;
+            uint ki = idx & 15u;
+            uint qb = qi * KS;
+            uint kb = ki * KS;
+            float s0 = 0.0, s1 = 0.0, s2 = 0.0;
+            for (uint d = 0u; d < 128u; ++d) {
+                float kv = float(s_K[kb + d]);
+                s0 = fma(float(s_Q[0][qb + d]), kv, s0);
+                s1 = fma(float(s_Q[1][qb + d]), kv, s1);
+                s2 = fma(float(s_Q[2][qb + d]), kv, s2);
+            }
+            s_S[0][idx] = s0;
+            s_S[1][idx] = s1;
+            s_S[2][idx] = s2;
+        }
+        barrier();
+
+        uint q_st_max = (pc.is_local != 0u && pos0 + 16u > pc.window_size) ? (pos0 + 16u - pc.window_size) : 0u;
+        bool full_unmasked = (kt0 >= q_st_max) && (kt0 + 15u <= pos0) && (t0 + 15u < pc.T);
+        bool has_rel = (int(pos0 + 15u) - int(kt0) >= 0) && (int(pos0) - int(kt0 + 15u) < int(pc.rel_extent));
+
+        if (tid < 48u) {
+            uint g = tid >> 4u;
+            uint qi = tid & 15u;
+            uint tok = t0 + qi;
+            float m_old = s_m[g][qi];
+            float m_new = m_old;
+            float sc_row[16];
+            if (full_unmasked && !has_rel) {
+                uint sb = qi * 16u;
+                for (uint k = 0u; k < 16u; ++k) {
+                    float val = s_S[g][sb + k];
+                    sc_row[k] = val;
+                    m_new = max(m_new, val);
+                }
+            } else if (tok < pc.T) {
+                uint q_pos = pos0 + qi;
+                uint q_seq = q_pos + 1u;
+                uint q_st = (pc.is_local != 0u && q_seq > pc.window_size) ? (q_seq - pc.window_size) : 0u;
+                vec4 rf0 = vec4(0.0), rf1 = vec4(0.0), rf2 = vec4(0.0), rf3 = vec4(0.0);
+                if (has_rel) {
+                    uint rfb = (tok * nq + h0 + g) * 4u;
+                    rf0 = rfeat4[rfb + 0u]; rf1 = rfeat4[rfb + 1u];
+                    rf2 = rfeat4[rfb + 2u]; rf3 = rfeat4[rfb + 3u];
+                }
+                uint sb = qi * 16u;
+                for (uint k = 0u; k < 16u; ++k) {
+                    uint kt = kt0 + k;
+                    float val = -1e30;
+                    if (kt >= q_st && kt <= q_pos) {
+                        val = s_S[g][sb + k];
+                        if (has_rel) {
+                            uint d = q_pos - kt;
+                            if (d < pc.rel_extent) {
+                                uint rp = d * 4u;
+                                float rb = dot(rproj4[rp + 0u], rf0) + dot(rproj4[rp + 1u], rf1)
+                                         + dot(rproj4[rp + 2u], rf2) + dot(rproj4[rp + 3u], rf3);
+                                val += rb * LOG2E;
+                            }
+                        }
+                        m_new = max(m_new, val);
+                    }
+                    sc_row[k] = val;
+                }
+            } else {
+                for (uint k = 0u; k < 16u; ++k) sc_row[k] = -1e30;
+            }
+            float al = exp2(m_old - m_new);
+            float lsum = s_l[g][qi] * al;
+            uint pb = qi * 16u;
+            for (uint k = 0u; k < 16u; ++k) {
+                float p = (sc_row[k] > -1e20) ? exp2(sc_row[k] - m_new) : 0.0;
+                lsum += p;
+                s_P[g][pb + k] = float16_t(p);
+            }
+            s_m[g][qi] = m_new;
+            s_l[g][qi] = lsum;
+            s_al[g][qi] = al;
+        }
+        barrier();
+
+        for (uint g = 0u; g < 3u; ++g) {
+            float al = s_al[g][o_qi];
+            for (uint d = 0u; d < 16u; ++d) acc[g][d] *= al;
+        }
+        uint pb = o_qi * 16u;
+        for (uint k = 0u; k < 16u; ++k) {
+            float p0 = float(s_P[0][pb + k]);
+            float p1 = float(s_P[1][pb + k]);
+            float p2 = float(s_P[2][pb + k]);
+            uint vb = k * KS + o_d0;
+            for (uint d = 0u; d < 16u; ++d) {
+                float vv = float(s_V[vb + d]);
+                acc[0][d] = fma(p0, vv, acc[0][d]);
+                acc[1][d] = fma(p1, vv, acc[1][d]);
+                acc[2][d] = fma(p2, vv, acc[2][d]);
+            }
+        }
+        barrier();
+    }
+
+    uint tok = t0 + o_qi;
+    if (tok < pc.T) {
+        for (uint g = 0u; g < 3u; ++g) {
+            float invl = 1.0 / max(s_l[g][o_qi], 1e-12);
+            uint h = h0 + g;
+            uint ob = (tok * nq + h) * hd4 + o_db * 4u;
+            for (uint d4 = 0u; d4 < 4u; ++d4) {
+                uint d = d4 * 4u;
+                out4[ob + d4] = vec4(acc[g][d], acc[g][d + 1u], acc[g][d + 2u], acc[g][d + 3u]) * invl;
+            }
+        }
+    }
+}

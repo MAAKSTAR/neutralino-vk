@@ -1,0 +1,115 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// Ultra-fast RDNA3 wave32 GEMV for fp16 (is_fp32=0) or fp32 (is_fp32=1) side matrices:
+// - fp16 cols==64 (msg_forget/msg_msg): 4 thr/row (2 uvec4/thr), 32 rows/WG -> dispatch (div_ceil(rows,32),1,1)
+// - fp16 cols==4608 (msg_down): 4 waves/row, 1 row/WG (64 WGs saturates 8 CUs!) -> dispatch (rows,1,1)
+// - other: 1 wave/row, 4 rows/WG -> dispatch (div_ceil(rows,4),1,1)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WBuf16 { uvec4 w16_4[]; };
+layout(std430, binding = 1) readonly buffer WBuf32 { float w32[]; };
+layout(std430, binding = 2) readonly buffer InBuf { vec4 x4[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float y[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint rows;
+    uint cols;
+    uint is_fp32;
+    uint act_mode; // 0=none, 1=sigmoid, 2=silu, 3=tanh
+} pc;
+
+shared float s_x64[64];
+shared float s_w[4];
+
+float act(float sum) {
+    if (pc.act_mode == 1u) return 1.0 / (1.0 + exp(-sum));
+    if (pc.act_mode == 2u) return sum / (1.0 + exp(-sum));
+    if (pc.act_mode == 3u) return tanh(sum);
+    return sum;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.is_fp32 == 0u && pc.cols == 64u) {
+        if (tid < 16u) {
+            vec4 xv = x4[tid];
+            uint b = tid << 2;
+            s_x64[b + 0u] = xv.x; s_x64[b + 1u] = xv.y; s_x64[b + 2u] = xv.z; s_x64[b + 3u] = xv.w;
+        }
+        barrier();
+        uint tr = tid & 3u;
+        uint row = (gl_WorkGroupID.x << 5) + (tid >> 2);
+        if (row >= pc.rows) return;
+        uvec4 p0 = w16_4[(row << 3) + tr];
+        uvec4 p1 = w16_4[(row << 3) + tr + 4u];
+        uint c0 = tr << 3, c1 = c0 + 32u;
+        vec2 a0 = unpackHalf2x16(p0.x), a1 = unpackHalf2x16(p0.y), a2 = unpackHalf2x16(p0.z), a3 = unpackHalf2x16(p0.w);
+        vec2 b0 = unpackHalf2x16(p1.x), b1 = unpackHalf2x16(p1.y), b2 = unpackHalf2x16(p1.z), b3 = unpackHalf2x16(p1.w);
+        float acc = fma(a0.x, s_x64[c0 + 0u], fma(a0.y, s_x64[c0 + 1u],
+                    fma(a1.x, s_x64[c0 + 2u], fma(a1.y, s_x64[c0 + 3u],
+                    fma(a2.x, s_x64[c0 + 4u], fma(a2.y, s_x64[c0 + 5u],
+                    fma(a3.x, s_x64[c0 + 6u], a3.y * s_x64[c0 + 7u])))))));
+        acc = fma(b0.x, s_x64[c1 + 0u], fma(b0.y, s_x64[c1 + 1u],
+              fma(b1.x, s_x64[c1 + 2u], fma(b1.y, s_x64[c1 + 3u],
+              fma(b2.x, s_x64[c1 + 4u], fma(b2.y, s_x64[c1 + 5u],
+              fma(b3.x, s_x64[c1 + 6u], fma(b3.y, s_x64[c1 + 7u], acc))))))));
+        float sum = subgroupClusteredAdd(acc, 4u);
+        if (tr == 0u) y[row] = act(sum);
+        return;
+    }
+
+    if (pc.is_fp32 == 0u && pc.cols == 4608u) {
+        uint row = gl_WorkGroupID.x;
+        if (row >= pc.rows) return;
+        uint n8 = pc.cols >> 3, base = row * n8;
+        float acc = 0.0;
+        for (uint j = tid; j < n8; j += 128u) {
+            uvec4 pk = w16_4[base + j];
+            uint xbi = j << 1;
+            vec2 v0 = unpackHalf2x16(pk.x), v1 = unpackHalf2x16(pk.y), v2 = unpackHalf2x16(pk.z), v3 = unpackHalf2x16(pk.w);
+            acc += dot(vec4(v0, v1), x4[xbi]) + dot(vec4(v2, v3), x4[xbi + 1u]);
+        }
+        float ws = subgroupAdd(acc);
+        if ((tid & 31u) == 0u) s_w[tid >> 5] = ws;
+        barrier();
+        if (tid == 0u) y[row] = act((s_w[0] + s_w[1]) + (s_w[2] + s_w[3]));
+        return;
+    }
+
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+    uint row = (gl_WorkGroupID.x << 2) + wave;
+    if (row >= pc.rows) return;
+
+    float acc = 0.0;
+    if (pc.is_fp32 != 0u) {
+        uint base = row * pc.cols;
+        uint n4 = pc.cols >> 2;
+        for (uint j = lane; j < n4; j += 32u) {
+            uint wb = base + (j << 2);
+            acc += dot(vec4(w32[wb], w32[wb + 1u], w32[wb + 2u], w32[wb + 3u]), x4[j]);
+        }
+        for (uint j = (n4 << 2) + lane; j < pc.cols; j += 32u) {
+            vec4 xv = x4[j >> 2];
+            acc = fma(w32[base + j], xv[j & 3u], acc);
+        }
+    } else {
+        uint n8 = pc.cols >> 3;
+        uint base = row * n8;
+        for (uint j = lane; j < n8; j += 32u) {
+            uvec4 pk = w16_4[base + j];
+            uint xbi = j << 1;
+            vec2 v0 = unpackHalf2x16(pk.x), v1 = unpackHalf2x16(pk.y), v2 = unpackHalf2x16(pk.z), v3 = unpackHalf2x16(pk.w);
+            acc += dot(vec4(v0, v1), x4[xbi]) + dot(vec4(v2, v3), x4[xbi + 1u]);
+        }
+    }
+
+    float sum = subgroupAdd(acc);
+    if (subgroupElect()) y[row] = act(sum);
+}

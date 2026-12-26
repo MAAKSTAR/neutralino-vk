@@ -1,0 +1,36 @@
+#version 460
+
+// Ultra-fast vec4 relative position bias projection: 1 thread per distance d, 64 dists/WG.
+// For d_rel == 16: 4x vec4 cached in LDS -> 11x fewer WGs than the old 16-lane wave kernel!
+// Dispatch: (div_ceil(num_dist, 64), num_q_heads, 1).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ProjBuf { vec4 proj4[]; };   // [rel_extent, d_rel/4]
+layout(std430, binding = 1) readonly buffer FeatBuf { vec4 feat4[]; };   // [num_q_heads, d_rel/4]
+layout(std430, binding = 2) writeonly buffer OutBuf { float rel_bias[]; }; // [num_q_heads, rel_extent]
+
+layout(push_constant) uniform PushConsts {
+    uint num_dist;
+    uint d_rel;      // 16 (multiple of 4)
+    uint rel_extent; // 1024
+} pc;
+
+shared vec4 s_feat[4];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.y;
+    uint d = (gl_WorkGroupID.x << 6) + tid;
+    uint d4 = pc.d_rel >> 2; // 4 for d_rel=16
+    if (tid < d4) s_feat[tid] = feat4[h * d4 + tid];
+    barrier();
+    if (d >= pc.num_dist) return;
+
+    uint pb = d * d4;
+    float acc = 0.0;
+    for (uint i = 0u; i < d4; ++i) {
+        acc += dot(proj4[pb + i], s_feat[i]);
+    }
+    rel_bias[h * pc.rel_extent + d] = acc;
+}

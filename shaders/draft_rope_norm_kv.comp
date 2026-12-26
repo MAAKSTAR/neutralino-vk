@@ -1,0 +1,77 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Per-head RMSNorm + half-split RoPE (theta=1e6) for draft head.
+// write_f16 == 0: writes float32 to OutF32 (for Q)
+// write_f16 == 1: writes float16 to ring buffer OutF16 at slot = (pos % ring_cap) (for K/K_ctx)
+// write_f16 == 2: no norm/RoPE, copies V float32 -> float16 ring buffer at slot = (pos % ring_cap)
+// Dispatch: (num_heads, 1, 1).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf { float src[]; };
+layout(std430, binding = 1) readonly buffer NormW { float nw[]; };
+layout(std430, binding = 2) writeonly buffer OutF32 { float dst32[]; };
+layout(std430, binding = 3) writeonly buffer OutF16 { float16_t dst16[]; };
+
+layout(push_constant) uniform PC {
+    uint num_heads;
+    uint head_dim;   // 128
+    uint pos;
+    uint ring_cap;
+    uint write_f16;
+    float eps;
+    float rope_theta;
+} pc;
+
+shared float s_x[128];
+shared float s_red[128];
+shared float s_inv;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint d = gl_LocalInvocationID.x;
+    uint D = pc.head_dim;
+    uint base = h * D;
+
+    if (pc.write_f16 == 2u) {
+        uint slot = pc.pos % pc.ring_cap;
+        uint kv_dim = pc.num_heads * D;
+        dst16[slot * kv_dim + base + d] = float16_t(src[base + d]);
+        return;
+    }
+
+    float v = src[base + d];
+    s_x[d] = v;
+    s_red[d] = v * v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (d < s) s_red[d] += s_red[d + s];
+        barrier();
+    }
+    if (d == 0u) s_inv = inversesqrt(s_red[0] / float(D) + pc.eps);
+    barrier();
+
+    float xn = s_x[d] * s_inv * nw[d];
+    s_x[d] = xn;
+    barrier();
+
+    uint half_d = D >> 1u;
+    uint j = (d < half_d) ? d : (d - half_d);
+    float inv_freq = pow(pc.rope_theta, -float(j) / float(half_d));
+    float ang = float(pc.pos) * inv_freq;
+    float cs = cos(ang);
+    float sn = sin(ang);
+    float out_v = (d < half_d)
+        ? (s_x[j] * cs - s_x[j + half_d] * sn)
+        : (s_x[j] * sn + s_x[j + half_d] * cs);
+
+    if (pc.write_f16 == 0u) {
+        dst32[base + d] = out_v;
+    } else {
+        uint slot = pc.pos % pc.ring_cap;
+        uint kv_dim = pc.num_heads * D;
+        dst16[slot * kv_dim + base + d] = float16_t(out_v);
+    }
+}

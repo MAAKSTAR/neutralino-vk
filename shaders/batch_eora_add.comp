@@ -1,0 +1,91 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// Batched FP16 rank-32 EoRA adapter across T tokens (gy = tok).
+// Matches eora_add.comp exact FP16 packing!
+//   stage=0: mid[t, r] = dot(B[r], x[t])    dispatch: (div_ceil(rank, 4), T, 1)
+//   stage=1: y[t, i]  += dot(A[i], mid[t])  dispatch: (div_ceil(rows, 32), T, 1)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ABuf { uvec4 a4[]; };
+layout(std430, binding = 1) readonly buffer BBuf { uvec4 b4[]; };
+layout(std430, binding = 2) readonly buffer InBuf { vec4 x4[]; };
+layout(std430, binding = 3) buffer OutBuf { float y[]; };
+layout(std430, binding = 4) buffer MidBuf { float mid[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint rows;
+    uint cols;
+    uint rank;  // 32
+    uint stage; // 0 or 1
+} pc;
+
+shared float s_mid[64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5;
+    uint stg = pc.stage & 1u;
+    uint packed_T = pc.stage >> 1u;
+    uint T_cnt = (packed_T > 0u) ? packed_T : 1u;
+    uint tok0 = (packed_T > 0u) ? 0u : gl_WorkGroupID.y;
+
+    if (stg == 0u) {
+        uint r = (gl_WorkGroupID.x << 2) + wave;
+        if (r >= pc.rank) return;
+        uint n8 = pc.cols >> 3;
+        uint c4 = pc.cols >> 2;
+        uint bbase = r * n8;
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        for (uint j = lane; j < n8; j += 32u) {
+            uvec4 pk = b4[bbase + j];
+            vec4 wa = vec4(unpackHalf2x16(pk.x), unpackHalf2x16(pk.y));
+            vec4 wb = vec4(unpackHalf2x16(pk.z), unpackHalf2x16(pk.w));
+            uint x0 = (tok0 + 0u) * c4 + (j << 1);
+            a0 += dot(wa, x4[x0]) + dot(wb, x4[x0 + 1u]);
+            if (T_cnt > 1u) { uint x1 = x0 + c4; a1 += dot(wa, x4[x1]) + dot(wb, x4[x1 + 1u]); }
+            if (T_cnt > 2u) { uint x2 = x0 + c4 * 2u; a2 += dot(wa, x4[x2]) + dot(wb, x4[x2 + 1u]); }
+            if (T_cnt > 3u) { uint x3 = x0 + c4 * 3u; a3 += dot(wa, x4[x3]) + dot(wb, x4[x3 + 1u]); }
+        }
+        float s0 = subgroupAdd(a0);
+        float s1 = (T_cnt > 1u) ? subgroupAdd(a1) : 0.0;
+        float s2 = (T_cnt > 2u) ? subgroupAdd(a2) : 0.0;
+        float s3 = (T_cnt > 3u) ? subgroupAdd(a3) : 0.0;
+        if (subgroupElect()) {
+            mid[(tok0 + 0u) * pc.rank + r] = s0;
+            if (T_cnt > 1u) mid[(tok0 + 1u) * pc.rank + r] = s1;
+            if (T_cnt > 2u) mid[(tok0 + 2u) * pc.rank + r] = s2;
+            if (T_cnt > 3u) mid[(tok0 + 3u) * pc.rank + r] = s3;
+        }
+    } else {
+        for (uint tt = 0u; tt < T_cnt; ++tt) {
+            if (tid < pc.rank) s_mid[tid] = mid[(tok0 + tt) * pc.rank + tid];
+            barrier();
+            uint n8_r = pc.rank >> 3;
+            uint tr = tid & 3u;
+            uint row = (gl_WorkGroupID.x << 5) + (tid >> 2);
+            if (row < pc.rows) {
+                uint base = row * n8_r;
+                float acc = 0.0;
+                for (uint j = tr; j < n8_r; j += 4u) {
+                    uvec4 pk = a4[base + j];
+                    uint rb = j << 3;
+                    vec2 v0 = unpackHalf2x16(pk.x), v1 = unpackHalf2x16(pk.y);
+                    vec2 v2 = unpackHalf2x16(pk.z), v3 = unpackHalf2x16(pk.w);
+                    acc = fma(v0.x, s_mid[rb + 0u], fma(v0.y, s_mid[rb + 1u],
+                          fma(v1.x, s_mid[rb + 2u], fma(v1.y, s_mid[rb + 3u],
+                          fma(v2.x, s_mid[rb + 4u], fma(v2.y, s_mid[rb + 5u],
+                          fma(v3.x, s_mid[rb + 6u], fma(v3.y, s_mid[rb + 7u], acc))))))));
+                }
+                float sum = subgroupClusteredAdd(acc, 4u);
+                if (tr == 0u) y[(tok0 + tt) * pc.rows + row] += sum;
+            }
+            if (tt + 1u < T_cnt) barrier();
+        }
+    }
+}

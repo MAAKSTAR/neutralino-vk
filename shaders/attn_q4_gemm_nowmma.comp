@@ -1,0 +1,167 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Portable non-WMMA fallback for batched 4-bit g128 GEMM (Intel Arc, RDNA2, older Vulkan 1.3 GPUs).
+// Matches attn_q4_gemm.comp bindings, push constants, and dispatch grid: (div_ceil(rows, BM), div_ceil(T, BN), 1).
+
+#ifndef BM
+#define BM 128u
+#endif
+#ifndef BN
+#define BN 256u
+#endif
+#ifndef NW
+#define NW 8u
+#endif
+#ifndef WS
+#define WS 72u
+#endif
+
+layout(local_size_x = NW * 32u, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PayBuf { uvec4 pay4[]; };
+layout(std430, binding = 1) readonly buffer ScaleBuf { float16_t scales[]; };
+layout(std430, binding = 2) readonly buffer InBuf { uvec4 x8[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float y[]; };
+
+layout(push_constant) uniform PushConsts {
+    uint rows;
+    uint cols;
+    uint T;
+    uint group_size;
+} pc;
+
+const float LLOYD4[16] = float[16](
+    -2.732758, -2.069208, -1.618241, -1.256414,
+    -0.942499, -0.656881, -0.388125, -0.128421,
+     0.128421,  0.388125,  0.656881,  0.942499,
+     1.256414,  1.618241,  2.069208,  2.732758
+);
+
+shared uint s_pair[256];
+shared float16_t s_W[64u * WS];
+shared float16_t s_X[64u * WS];
+
+void unpack_half_row(uint pk0, uint pk1, uint pk2, uint pk3, uint dst, float16_t sc) {
+    f16vec2 v;
+    v = unpackFloat2x16(s_pair[ pk0         & 0xFFu]) * sc; s_W[dst +  0u] = v.x; s_W[dst +  1u] = v.y;
+    v = unpackFloat2x16(s_pair[(pk0 >>  8u) & 0xFFu]) * sc; s_W[dst +  2u] = v.x; s_W[dst +  3u] = v.y;
+    v = unpackFloat2x16(s_pair[(pk0 >> 16u) & 0xFFu]) * sc; s_W[dst +  4u] = v.x; s_W[dst +  5u] = v.y;
+    v = unpackFloat2x16(s_pair[(pk0 >> 24u) & 0xFFu]) * sc; s_W[dst +  6u] = v.x; s_W[dst +  7u] = v.y;
+    v = unpackFloat2x16(s_pair[ pk1         & 0xFFu]) * sc; s_W[dst +  8u] = v.x; s_W[dst +  9u] = v.y;
+    v = unpackFloat2x16(s_pair[(pk1 >>  8u) & 0xFFu]) * sc; s_W[dst + 10u] = v.x; s_W[dst + 11u] = v.y;
+    v = unpackFloat2x16(s_pair[(pk1 >> 16u) & 0xFFu]) * sc; s_W[dst + 12u] = v.x; s_W[dst + 13u] = v.y;
+    v = unpackFloat2x16(s_pair[(pk1 >> 24u) & 0xFFu]) * sc; s_W[dst + 14u] = v.x; s_W[dst + 15u] = v.y;
+    v = unpackFloat2x16(s_pair[ pk2         & 0xFFu]) * sc; s_W[dst + 16u] = v.x; s_W[dst + 17u] = v.y;
+    v = unpackFloat2x16(s_pair[(pk2 >>  8u) & 0xFFu]) * sc; s_W[dst + 18u] = v.x; s_W[dst + 19u] = v.y;
+    v = unpackFloat2x16(s_pair[(pk2 >> 16u) & 0xFFu]) * sc; s_W[dst + 20u] = v.x; s_W[dst + 21u] = v.y;
+    v = unpackFloat2x16(s_pair[(pk2 >> 24u) & 0xFFu]) * sc; s_W[dst + 22u] = v.x; s_W[dst + 23u] = v.y;
+    v = unpackFloat2x16(s_pair[ pk3         & 0xFFu]) * sc; s_W[dst + 24u] = v.x; s_W[dst + 25u] = v.y;
+    v = unpackFloat2x16(s_pair[(pk3 >>  8u) & 0xFFu]) * sc; s_W[dst + 26u] = v.x; s_W[dst + 27u] = v.y;
+    v = unpackFloat2x16(s_pair[(pk3 >> 16u) & 0xFFu]) * sc; s_W[dst + 28u] = v.x; s_W[dst + 29u] = v.y;
+    v = unpackFloat2x16(s_pair[(pk3 >> 24u) & 0xFFu]) * sc; s_W[dst + 30u] = v.x; s_W[dst + 31u] = v.y;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint NT = NW * 32u;
+    const uint r0 = gl_WorkGroupID.x * BM;
+    const uint t0 = gl_WorkGroupID.y * BN;
+    const uint tm_all = (t0 < pc.T) ? min(BN, pc.T - t0) : 0u;
+    if (tm_all == 0u || r0 >= pc.rows) return;
+
+    for (uint i = tid; i < 256u; i += NT)
+        s_pair[i] = packHalf2x16(vec2(LLOYD4[i & 15u], LLOYD4[i >> 4u]));
+    barrier();
+
+    const uint n_ct = pc.cols >> 6u;
+    const uint n_grp = pc.cols >> 7u;
+    const uint c8 = pc.cols >> 3u;
+    // 256 threads laid out as 16 rows x 16 tok-cols; each micro-tile covers 16 rows x 64 toks?
+    // Wait: for BM=128 (8 row-chunks of 16) or BM=64 (4 row-chunks of 16) we process 1 row-band of 32?
+    // Clean zero-spill layout: 16 token groups of 4 (=64 toks/subtile) x 16 row groups of 4 (=64 rows/pass).
+    const uint tx = tid & 15u;       // 0..15 -> 4 tokens each (64 tokens per pass)
+    const uint ty = tid >> 4u;       // 0..15 -> 4 rows each (64 rows per pass)
+    const uint RPASS = BM >> 6u;     // 2 for BM=128, 1 for BM=64
+
+    for (uint tb = 0u; tb < tm_all; tb += 64u) {
+        const uint tm = min(64u, tm_all - tb);
+        for (uint rp = 0u; rp < RPASS; ++rp) {
+            const uint rb = rp * 64u;
+            float acc[4][4];
+            for (uint m = 0u; m < 4u; ++m)
+                for (uint n = 0u; n < 4u; ++n)
+                    acc[m][n] = 0.0;
+
+            for (uint ct = 0u; ct < n_ct; ++ct) {
+                for (uint i = tid; i < 64u * 2u; i += NT) {
+                    uint row_l = i >> 1u;
+                    uint half_c = i & 1u;
+                    uint gr = r0 + rb + row_l;
+                    uint dst = row_l * WS + half_c * 32u;
+                    if (gr < pc.rows) {
+                        uint rt = gr >> 5u;
+                        uint rl = gr & 31u;
+                        uvec4 pk = pay4[rt * n_ct * 64u + ct * 64u + half_c * 32u + rl];
+                        float16_t sc = scales[rt * n_grp * 32u + (ct >> 1u) * 32u + rl];
+                        unpack_half_row(pk.x, pk.y, pk.z, pk.w, dst, sc);
+                    } else {
+                        for (uint j = 0u; j < 32u; ++j) s_W[dst + j] = float16_t(0.0);
+                    }
+                }
+                uint cb8 = ct << 3u;
+                for (uint i = tid; i < 64u * 8u; i += NT) {
+                    uint tt = i >> 3u;
+                    uint j8 = i & 7u;
+                    uint dst = tt * WS + (j8 << 3u);
+                    if (tt < tm) {
+                        uvec4 pk = x8[(t0 + tb + tt) * c8 + cb8 + j8];
+                        f16vec2 a0 = unpackFloat2x16(pk.x), a1 = unpackFloat2x16(pk.y);
+                        f16vec2 a2 = unpackFloat2x16(pk.z), a3 = unpackFloat2x16(pk.w);
+                        s_X[dst + 0u] = a0.x; s_X[dst + 1u] = a0.y; s_X[dst + 2u] = a1.x; s_X[dst + 3u] = a1.y;
+                        s_X[dst + 4u] = a2.x; s_X[dst + 5u] = a2.y; s_X[dst + 6u] = a3.x; s_X[dst + 7u] = a3.y;
+                    } else {
+                        for (uint q = 0u; q < 8u; ++q) s_X[dst + q] = float16_t(0.0);
+                    }
+                }
+                barrier();
+
+                const uint r_base = ty * 4u;
+                const uint t_base = tx * 4u;
+                for (uint k = 0u; k < 64u; ++k) {
+                    float wv[4];
+                    float xv[4];
+                    wv[0] = float(s_W[(r_base + 0u) * WS + k]);
+                    wv[1] = float(s_W[(r_base + 1u) * WS + k]);
+                    wv[2] = float(s_W[(r_base + 2u) * WS + k]);
+                    wv[3] = float(s_W[(r_base + 3u) * WS + k]);
+                    xv[0] = float(s_X[(t_base + 0u) * WS + k]);
+                    xv[1] = float(s_X[(t_base + 1u) * WS + k]);
+                    xv[2] = float(s_X[(t_base + 2u) * WS + k]);
+                    xv[3] = float(s_X[(t_base + 3u) * WS + k]);
+                    for (uint m = 0u; m < 4u; ++m) {
+                        acc[m][0] = fma(wv[m], xv[0], acc[m][0]);
+                        acc[m][1] = fma(wv[m], xv[1], acc[m][1]);
+                        acc[m][2] = fma(wv[m], xv[2], acc[m][2]);
+                        acc[m][3] = fma(wv[m], xv[3], acc[m][3]);
+                    }
+                }
+                barrier();
+            }
+
+            const uint r_base = ty * 4u;
+            const uint t_base = tx * 4u;
+            for (uint n = 0u; n < 4u; ++n) {
+                uint tt = t_base + n;
+                if (tt >= tm) continue;
+                uint out_b = (t0 + tb + tt) * pc.rows + r0 + rb + r_base;
+                for (uint m = 0u; m < 4u; ++m) {
+                    if (r0 + rb + r_base + m < pc.rows) {
+                        y[out_b + m] = acc[m][n];
+                    }
+                }
+            }
+        }
+    }
+}
